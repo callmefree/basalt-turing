@@ -212,3 +212,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+## Two Turing cards (TP2)
+
+A separate opt-in executable, `bin/basalt-tp2`, runs this model tensor-parallel across two `sm_75` cards (for example
+2x RTX 2080 Ti 22 GB) over NVLink/CUDA P2P, with the sm_75 kernels and MTP v2 from Strata's sFNX split engine.  It
+uses the split-native GGUF and MTP runtime files rather than a `.basalt` pack: [guide](qwen4-35b-a3b-tp2.md).

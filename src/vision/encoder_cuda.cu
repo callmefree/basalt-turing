@@ -4,7 +4,6 @@
 #include "basalt/vision/encoder_cuda.hpp"
 
 #include <cublas_v2.h>
-#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -17,6 +16,7 @@
 #include "basalt/vision/preprocess.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
+#include "vision_types.cuh"
 
 namespace basalt::vision {
 
@@ -92,7 +92,7 @@ struct CudaEncoder::Impl {
     };
     struct Layer {
         float *ln1w, *ln1b, *ln2w, *ln2b, *bqkv, *bo, *bup, *bdown, *ls1, *ls2, *apost, *fpost, *qn, *kn;
-        __nv_bfloat16 *wqkv, *wo, *wup, *wdown;
+        v16 *wqkv, *wo, *wup, *wdown;
     };
     int layers = 0, proj = 0, nmax = 0;
     float eps = 1e-6f;
@@ -140,11 +140,11 @@ struct CudaEncoder::Impl {
     std::vector<Layer> L;
     float *wpatch = nullptr, *wpatch2 = nullptr, *bpatch = nullptr, *pos = nullptr, *postw = nullptr, *postb = nullptr, *bm0 = nullptr, *bm2 = nullptr, *newline = nullptr;
     float* clsrow = nullptr;
-    __nv_bfloat16 *wm0 = nullptr, *wm2 = nullptr, *wpatch16 = nullptr;
+    v16 *wm0 = nullptr, *wm2 = nullptr, *wpatch16 = nullptr;
     // work buffers (nmax patches; the class-token tower's products a chunk of rows at a time); d_patches holds the picture's
     // bytes for the class-token tower
     float *d_patches = nullptr, *x = nullptr, *g = nullptr, *rope = nullptr, *d_out = nullptr;
-    __nv_bfloat16* act = nullptr;
+    v16* act = nullptr;
     __half *qh = nullptr, *kh = nullptr, *vh = nullptr;
 
     struct StreamSyncOnFail {
@@ -213,10 +213,15 @@ struct CudaEncoder::Impl {
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    bool gemm_bf16(const v16* X, const v16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
+#if defined(BASALT_VISION_SM75)
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
+                        CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+#else
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+#endif
         return true;
     }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
@@ -337,6 +342,19 @@ struct CudaEncoder::Impl {
         auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
             const auto* t = m.need(n, type, count, er);
             if (!t) { ok = false; return; }
+#if defined(BASALT_VISION_SM75)
+            if (type == 30 && esize == 2) {   // the pack stores the projector's matrices as BF16; sm_75 reads F16
+                const uint16_t* src = (const uint16_t*) t->data;
+                uint16_t* dst = (uint16_t*) (image + off);
+                for (int64_t i = 0; i < count; ++i) {
+                    const uint32_t u = (uint32_t) src[i] << 16;
+                    float f;
+                    std::memcpy(&f, &u, 4);
+                    dst[i] = __half_as_ushort(__float2half_rn(f));
+                }
+                return;
+            }
+#endif
             std::memcpy(image + off, t->data, (size_t) count * esize);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
@@ -618,8 +636,8 @@ struct CudaEncoder::Impl {
         auto at = [&](size_t off) { return arena + off; };
         wpatch = (float*) at(o_wpatch); wpatch2 = (float*) at(o_wpatch2); bpatch = (float*) at(o_bpatch); pos = (float*) at(o_pos);
         postw = (float*) at(o_postw); postb = (float*) at(o_postb); newline = (float*) at(o_newline); bm0 = (float*) at(o_bm0); bm2 = (float*) at(o_bm2);
-        wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
-        wpatch16 = (__nv_bfloat16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
+        wm0 = (v16*) at(o_wm0); wm2 = (v16*) at(o_wm2);
+        wpatch16 = (v16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
         stdb = (float*) at(o_stdb); stds = (float*) at(o_stds);
         L.resize(pool ? 2 : layers);   // the pooled tower's two slots, laid out as its first layer
         for (int l = 0; l < (int) L.size(); ++l) {
@@ -630,15 +648,15 @@ struct CudaEncoder::Impl {
             Layer& y = L[l];
             y.ln1w = (float*) at(o.ln1w); y.ln1b = (float*) at(o.ln1b); y.ln2w = (float*) at(o.ln2w); y.ln2b = (float*) at(o.ln2b);
             y.bqkv = (float*) at(o.bqkv); y.bo = (float*) at(o.bo); y.bup = (float*) at(o.bup); y.bdown = (float*) at(o.bdown);
-            y.wqkv = (__nv_bfloat16*) at(o.wqkv); y.wo = (__nv_bfloat16*) at(o.wo);
-            y.wup = (__nv_bfloat16*) at(o.wup); y.wdown = (__nv_bfloat16*) at(o.wdown);
+            y.wqkv = (v16*) at(o.wqkv); y.wo = (v16*) at(o.wo);
+            y.wup = (v16*) at(o.wup); y.wdown = (v16*) at(o.wdown);
             y.ls1 = (float*) at(o.ls1); y.ls2 = (float*) at(o.ls2);
             y.apost = (float*) at(o.apost); y.fpost = (float*) at(o.fpost); y.qn = (float*) at(o.qn); y.kn = (float*) at(o.kn);
         }
         size_t cur = dev_weights();
         auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
         d_patches = (float*) next(w.patches); x = (float*) next(w.x); g = (float*) next(w.g);
-        act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
+        act = (v16*) next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
@@ -721,9 +739,9 @@ struct CudaEncoder::Impl {
             std::vector<float> h(count);
             if (!bf) CK(basalt::core::device_copy(h.data(), dev, count * 4, cudaMemcpyDeviceToHost));
             else {
-                std::vector<__nv_bfloat16> b(count);
+                std::vector<v16> b(count);
                 CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < count; ++i) h[i] = __bfloat162float(b[i]);
+                for (size_t i = 0; i < count; ++i) h[i] = vision_v2f(b[i]);
             }
             tap(name, h.data(), count);
             return true;
@@ -867,9 +885,9 @@ struct CudaEncoder::Impl {
             std::vector<float> hbuf(count);
             if (!bf) CK(basalt::core::device_copy(hbuf.data(), dev, count * 4, cudaMemcpyDeviceToHost));
             else {
-                std::vector<__nv_bfloat16> b(count);
+                std::vector<v16> b(count);
                 CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < count; ++i) hbuf[i] = __bfloat162float(b[i]);
+                for (size_t i = 0; i < count; ++i) hbuf[i] = vision_v2f(b[i]);
             }
             tap(name, hbuf.data(), count);
             return true;
