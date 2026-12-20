@@ -24,6 +24,7 @@
 #   MAX_CONTEXT=1048576
 #   BATCH=1            server batch slots (default 1; grammar is enforced in batch slots too)
 #   PORT=8095          API port
+#   HOST=127.0.0.1     API bind address (0.0.0.0 serves the whole LAN)
 #   GPUS=0,1           TP2 cards
 #   CONV_CACHE_MIB=4096
 #   CACHE              config, logs and packs (default: $HOME/.cache/basalt)
@@ -68,6 +69,7 @@ DRAFT_VOCAB="${DRAFT_VOCAB:-$MTP_DIR/draft_vocab.bin}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-$BASE/expert-profile-q4lite-uniform-raw.bin}"
 
 PORT="${PORT:-8095}"
+HOST="${HOST:-127.0.0.1}"
 GPUS="${GPUS:-0,1}"
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
 # Up to the K/V pool's own pages, all routed experts fit in VRAM. Longer contexts reserve a
@@ -215,7 +217,7 @@ launch_server() {
         "$PY" -m serve.server \
         --engine-bin "$ENGINE_SHIM" \
         --config "$CONFIG" \
-        --host 127.0.0.1 \
+        --host "$HOST" \
         --port "$PORT" \
         --thinking-loop-coverage "$THINKING_LOOP_COVERAGE" \
         >> "$SERVER_LOG" 2>&1 &
@@ -229,7 +231,7 @@ wait_ready_status() {
         if [ -n "$status" ]; then
             loaded="$("$PY" -c 'import json,sys; print(json.load(sys.stdin).get("loaded"))' <<<"$status" 2>/dev/null || true)"
             if [ "$loaded" = "True" ]; then
-                echo "basalt_qwen4-tp2-nvlink: ready at http://127.0.0.1:$PORT/v1  (pid $(cat "$PIDFILE"))"
+                echo "basalt_qwen4-tp2-nvlink: ready at http://$HOST:$PORT/v1  (pid $(cat "$PIDFILE"))"
                 return 0
             fi
         fi
