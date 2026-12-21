@@ -171,6 +171,7 @@ write_config() {
     "$PY" - "$CONFIG" "$META_PACK" "$NATIVE" "$DRAFT" "$MTP_DIR" "$DRAFT_MODEL" "$DRAFT_VOCAB" "$MODEL_NAME" "$MAX_CONTEXT" "$SPEC" "$LOOKUP" "$CONV_CACHE_MIB" "$BATCH" "$GPUS" "$VISION_MODE" "$VISION_BIN" "$GRAMMAR" <<'PYEOF'
 import json, sys
 (out, meta_pack, native, draft, mtp_dir, draft_model, draft_vocab, model_name, ctx, spec, lookup, conv_mib, batch, gpus, vision_mode, vision_bin, grammar) = sys.argv[1:]
+cards = [int(g) for g in gpus.split(",") if g.strip()]
 cfg = {
     "version": 2,
     "engine": {
@@ -184,11 +185,12 @@ cfg = {
     "models": [{
         "model": meta_pack,
         "alias": model_name,
-        "gpu": [int(g) for g in gpus.split(",") if g.strip()],
-        "gpu-mode": "tensor",
+        "gpu": cards,
         "grammar": bool(int(grammar)),
     }],
 }
+if len(cards) > 1:
+    cfg["models"][0]["gpu-mode"] = "tensor"
 if draft == "dflash2":
     cfg["engine"]["draft-model"] = draft_model
     cfg["engine"]["draft-vocab"] = draft_vocab
