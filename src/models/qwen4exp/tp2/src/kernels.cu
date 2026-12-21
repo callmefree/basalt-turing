@@ -636,6 +636,7 @@ __device__ __forceinline__ void att_merge(float& m, float& z, float& a, float m2
     m = mn;
 }
 
+#if FNX_NCARD > 1
 // the cards' partials reduced onto each head's card (chunk c: heads [ATT_OWN c, ATT_OWN (c + 1))) in NCARD - 1 hops on
 // the ring: card g sends its partial of chunk g - 1 to g + 1; each card after merges its own into it and sends it on,
 // until the chunk's card, which merges its own last and applies the gate: out[t][h - ATT_OWN g] for its heads. fp32 LL
@@ -692,53 +693,62 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
 }
+#endif
 
 // The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
 // sender, the ring's NCARD - 1 slots), then merges the chunk it owns: its own partial and the senders' in card order 0 .. NCARD - 1.
 // A hop on HIP costs a cross-card flag round trip (13-20 us); the ring's NCARD - 1 of them were most of the merge's 360 us on four cards.
 __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg, const float* part, float* out, int T,
                                                       const unsigned* tagp, int call) {
-    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
     constexpr int W = HD + 2;
-    const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
-    auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
-    auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
-    auto put = [&](unsigned long long* p, float v) {
-        *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
-    };
-    auto take = [&](const unsigned long long* p) {
-        const long long t0 = clock64();
-        unsigned long long w;
-        for (;;) {
-            w = *(const volatile unsigned long long*) p;
-            if ((unsigned) (w >> 32) == tag) break;
-            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
-        }
-        return __uint_as_float((unsigned) w);
-    };
-    for (int c = 0; c < NCARD; ++c) {   // push my partial of every other card's chunk to its owner
-        if (c == g) continue;
-        unsigned long long* in_c = (unsigned long long*) r.peer_in[c] + (tag & 1) * set_sz;
-        const int sl = slot_of(g, c);
-        put(word(in_c, sl, i), mine(c, i));
-        if (i == 0) {
-            put(word(in_c, sl, HD), mine(c, HD));
-            put(word(in_c, sl, HD + 1), mine(c, HD + 1));
-        }
-    }
-    unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
     float m = 0.f, z = 0.f, a = 0.f;
-    for (int src = 0; src < NCARD; ++src) {   // merge in card order: the same on whichever card owns the chunk
-        float m2, z2, a2;
-        if (src == g) m2 = mine(g, HD), z2 = mine(g, HD + 1), a2 = mine(g, i);
-        else {
-            const int sl = slot_of(src, g);
-            m2 = take(word(in, sl, HD)), z2 = take(word(in, sl, HD + 1)), a2 = take(word(in, sl, i));
+    if constexpr (NCARD > 1) {
+        const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+        const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
+        auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
+        auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
+        auto put = [&](unsigned long long* p, float v) {
+            *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
+        };
+        auto take = [&](const unsigned long long* p) {
+            const long long t0 = clock64();
+            unsigned long long w;
+            for (;;) {
+                w = *(const volatile unsigned long long*) p;
+                if ((unsigned) (w >> 32) == tag) break;
+                if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+            }
+            return __uint_as_float((unsigned) w);
+        };
+        for (int c = 0; c < NCARD; ++c) {   // push my partial of every other card's chunk to its owner
+            if (c == g) continue;
+            unsigned long long* in_c = (unsigned long long*) r.peer_in[c] + (tag & 1) * set_sz;
+            const int sl = slot_of(g, c);
+            put(word(in_c, sl, i), mine(c, i));
+            if (i == 0) {
+                put(word(in_c, sl, HD), mine(c, HD));
+                put(word(in_c, sl, HD + 1), mine(c, HD + 1));
+            }
         }
-        if (src == 0) m = m2, z = z2, a = a2;
-        else att_merge(m, z, a, m2, z2, a2);
+        unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
+        for (int src = 0; src < NCARD; ++src) {   // merge in card order: the same on whichever card owns the chunk
+            float m2, z2, a2;
+            if (src == g) m2 = mine(g, HD), z2 = mine(g, HD + 1), a2 = mine(g, i);
+            else {
+                const int sl = slot_of(src, g);
+                m2 = take(word(in, sl, HD)), z2 = take(word(in, sl, HD + 1)), a2 = take(word(in, sl, i));
+            }
+            if (src == 0) m = m2, z = z2, a = a2;
+            else att_merge(m, z, a, m2, z2, a2);
+        }
+    } else {
+        (void) tagp;
+        (void) call;
+        m = mine(0, HD);
+        z = mine(0, HD + 1);
+        a = mine(0, i);
     }
     const int hg = g * ATT_OWN + hl;
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
@@ -947,29 +957,45 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
 // instead of the ring's NCARD - 1. A tagged word is its own valid flag, so there is no fence and no flag write; 2 (NCARD - 1) hops of a cross-card
 // round trip (13-20 us each on HIP) become one.
 __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
-    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
-    const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
     static_assert(NCARD < 3 || NP <= 2 * (NCARD - 1) * RCH, "the one-hop sum's mailbox (2 sets x MAXT x NP words) must fit the ring's receive buffer");
-    const size_t set_sz = (size_t) MAXT * NP;
-    unsigned long long* mine = (unsigned long long*) r.in + (tag & 1) * set_sz;
-    for (int e = tid; e < T * NP; e += n) {
-        if (*(volatile const unsigned*) r.err & 1u) return;   // a peer never came: do not wait out every element's timeout
-        const int t = e / NP, p = e % NP;
-        const float2 v = ring_x2(x, m, T, t, p);
-        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
-        const __half2 h = __floats2half2_rn(v.x, v.y);
-        *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
-        float2 sum = make_float2(0.f, 0.f);
+    if constexpr (NCARD > 1) {
+        const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+        const int g = r.card;
+        const size_t set_sz = (size_t) MAXT * NP;
+        unsigned long long* mine = (unsigned long long*) r.in + (tag & 1) * set_sz;
+        for (int e = tid; e < T * NP; e += n) {
+            if (*(volatile const unsigned*) r.err & 1u) return;   // a peer never came: do not wait out every element's timeout
+            const int t = e / NP, p = e % NP;
+            const float2 v = ring_x2(x, m, T, t, p);
+            if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
+            const __half2 h = __floats2half2_rn(v.x, v.y);
+            *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
+            float2 sum = make_float2(0.f, 0.f);
 #pragma unroll
-        for (int src = 0; src < NCARD; ++src) {
-            const float2 w = src == g ? __half22float2(h) : rtake((const unsigned long long*) r.peer_in[src] + (tag & 1) * set_sz + e, tag, r.err);
-            sum = src == 0 ? w : add2(sum, w);
+            for (int src = 0; src < NCARD; ++src) {
+                const float2 w = src == g ? __half22float2(h) : rtake((const unsigned long long*) r.peer_in[src] + (tag & 1) * set_sz + e, tag, r.err);
+                sum = src == 0 ? w : add2(sum, w);
+            }
+            x[2 * e] = sum.x;
+            x[2 * e + 1] = sum.y;
         }
-        x[2 * e] = sum.x;
-        x[2 * e + 1] = sum.y;
+    } else {
+        (void) tagp;
+        (void) call;
+        for (int e = tid; e < T * NP; e += n) {
+            const int t = e / NP, p = e % NP;
+            const float2 v = ring_x2(x, m, T, t, p);
+            if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
+            const __half2 h = __floats2half2_rn(v.x, v.y);
+            const float2 w = __half22float2(h);
+            x[2 * e] = w.x;
+            x[2 * e + 1] = w.y;
+        }
     }
 }
 
+#if FNX_NCARD > 1
 // The window sum in ONE hop with the words PUSHED into the other cards' device memory (FNX_PEER, AMD): every card stores its tagged word of each (row, pair) into
 // slot [source = this card] of every other card's mailbox (a posted remote store, 27 GB/s, no cache to go stale), then reads its own mailbox (local memory) for the
 // others' words and adds all NCARD values in card order. A flag round trip over peer memory is 2.1-2.3 us against 13-20 us for stream flags; reads FROM a peer are
@@ -1000,6 +1026,7 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
         x[2 * e + 1] = sum.y;
     }
 }
+#endif
 
 // ---------------------------------------------------------------- argmax
 // a float's bits made monotone as unsigned (larger float, larger key)
@@ -1414,7 +1441,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
-size_t att_ring_words() { return NCARD == 1 ? (size_t) 2 : (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+size_t att_ring_words() { return NCARD == 1 ? (size_t) 0 : (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
 size_t qsa_flag_words() { return 2 * 256; }
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
@@ -1431,8 +1458,12 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     cudaStream_t s = (cudaStream_t) st;
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+#if FNX_NCARD > 1
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+#else
+    k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+#endif
     ck_launch("attn");
 }
 
@@ -1453,8 +1484,12 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+#if FNX_NCARD > 1
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+#else
+    k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+#endif
     ck_launch("attn finish");
 }
 
@@ -1529,6 +1564,7 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
     ck_launch("ple_post");
 }
 
+#if FNX_NCARD > 1
 // flags: [2 sets][kind: the reduce steps' (in), then the finished chunks' (ag)][block]; on n cards kinds 0..n-2 are in
 // steps 0..n-2 and kinds n-1..2n-3 ag steps n-1..2n-3 (three cards: in step 0, in step 1, ag step 2, ag step 3)
 constexpr int RB_BLOCKS = 240, RB_KINDS = 2 * NCARD - 2;
@@ -1637,13 +1673,17 @@ __global__ void k_ring_big_out(Ring r, float* x, int T, const unsigned* tagp, in
         x[2 * e + 1] = v.y;
     }
 }
+#else
+size_t ring_flag_words() { return 0; }
+#endif
 
-size_t ring_in_words(int rows) { return NCARD == 1 ? (size_t) 2 * rows * NP : (size_t) 2 * RSTEPS * rows * RCH * 2; }
-size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
+size_t ring_in_words(int rows) { return NCARD == 1 ? (size_t) 0 : (size_t) 2 * RSTEPS * rows * RCH * 2; }
+size_t ring_ag_words(int rows) { return NCARD == 1 ? (size_t) 0 : (size_t) 2 * rows * N * 2; }
 
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+#if FNX_NCARD > 1
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));
@@ -1652,6 +1692,7 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         ck_launch("ring_sum (chunk)");
         return;
     }
+#endif
     int grid = std::max(4, std::min(T > MAXT ? 240 : 40, (T * NP / NCARD + 255) / 256));
 #if FNX_HIP
     // FNX_RING_GRID=n (screen): the one-hop window sum on n blocks of 256 threads instead of at most 40; at 16 rows the 17 blocks left each thread 3-4 elements to push and then wait for
@@ -1661,19 +1702,25 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
     }
 #endif
+#if FNX_NCARD > 1
     if (r.peer && T <= MAXT) {
         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop, peer push)");
         return;
     }
+#endif
     if (r.onehop && T <= MAXT) {
         k_ring_a2a<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop)");
         return;
     }
-    if (r.f32) k_ring<true><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
-    else k_ring<false><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
-    ck_launch("ring_sum");
+    if constexpr (NCARD > 1) {
+        if (r.f32) k_ring<true><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        else k_ring<false><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum");
+    } else {
+        throw std::runtime_error("ring_sum: multi-hop ring path is unavailable on a single card (FNX_NCARD=1)");
+    }
 }
 
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,

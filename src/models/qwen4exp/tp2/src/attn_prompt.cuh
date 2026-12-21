@@ -192,10 +192,14 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
     const int t = blockIdx.x, hl = blockIdx.y, i = threadIdx.x;
     const size_t at = ((size_t) t * ATT_OWN + hl) * AP_W;
     float m = own[at + HD], z = own[at + HD + 1], a = own[at + i];
+    if constexpr (NCARD > 1) {
 #pragma unroll
-    for (int k = 0; k < NCARD - 1; ++k) {
-        const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
-        att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
+        for (int k = 0; k < NCARD - 1; ++k) {
+            const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
+            att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
+        }
+    } else {
+        (void) recv;
     }
     const int hg = card * ATT_OWN + hl;
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);

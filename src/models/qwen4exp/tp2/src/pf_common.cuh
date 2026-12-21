@@ -129,6 +129,7 @@ static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* 
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
 }
 
+#if FNX_NCARD > 1
 constexpr int PF_RING_STEPS = pf_ring_steps(NCARD);   // flags a set holds
 
 // out = f16(x) over n values (n even)
@@ -496,5 +497,6 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
         }
     }
 }
+#endif   // FNX_NCARD > 1
 
 }  // namespace fnx

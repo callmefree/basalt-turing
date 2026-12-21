@@ -120,6 +120,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // FNX_PEER (AMD only; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
     // (kernel stores into the peer, a full read-back compare on both sides, a flag round trip); any failure leaves the host exchange for the whole run with one line.
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
+#if FNX_NCARD > 1
     bool peer_on = false;
     int peer_parts = 0;
 #if !FNX_HOSTRING && !FNX_HIP
@@ -190,6 +191,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         return p;
     };
 #endif
+#endif   // FNX_NCARD > 1
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -314,6 +316,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
+#if FNX_NCARD > 1
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
         b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT));
         b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT));
@@ -332,6 +335,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         if (NCARD == 2 && peer_on && (peer_parts & 2))
             b->att_ring.qsa_flag = (unsigned*) pxalloc(qsa_flag_words() * sizeof(unsigned));
 #endif
+#else
+        b->ring.f32 = ring_f32();
+        if (b->ring.f32)
+            throw std::runtime_error("FNX_RING_F32=1 is not supported on a single card (FNX_NCARD=1)");
+        if (env_int("FNX_ONEHOP", 1) == 0)
+            throw std::runtime_error("FNX_ONEHOP=0 is not supported on a single card (FNX_NCARD=1)");
+        b->ring.in = b->ring.ag = b->ring.next_in = b->ring.next_ag = nullptr;
+        b->ring.err = dalloc<unsigned>(1);
+        b->att_ring.card = c;
+        b->att_ring.err = b->ring.err;
+#endif
         cb_.push_back(b);
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
@@ -340,6 +354,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                          "no peer probe, IOMMU and BAR1 checks skipped\n");
 #endif
+#if FNX_NCARD > 1
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
@@ -359,6 +374,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
+#else
+    cb_[0]->ring.onehop = cb_[0]->att_ring.onehop = true;
+    cb_[0]->ring.peer = false;
+#endif
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
@@ -506,6 +525,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 
 void Engine::clear_rings() {
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
+#if FNX_NCARD > 1
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
@@ -516,6 +536,7 @@ void Engine::clear_rings() {
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
+#endif
     std::fprintf(stderr, "fnx: ring tags reached %u: the rings' buffers cleared, tags start again\n", tag_max_);
     tag_max_ = 1;
 }
