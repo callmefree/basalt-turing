@@ -91,7 +91,7 @@ add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
 target_link_libraries(basalt-vision PRIVATE vision_cuda)
 basalt_ship_to_bin(basalt-vision)
-if(BASALT_TP2)
+if(BASALT_TP2 OR BASALT_TP1)
   # The sm_75 (Turing) build: the same encoder on F16 tensor cores, which those cards have; the pack's BF16
   # projector matrices are converted on the way to the device.
   add_library(vision_cuda_sm75 STATIC
@@ -102,13 +102,26 @@ if(BASALT_TP2)
   target_compile_definitions(vision_cuda_sm75 PUBLIC BASALT_VISION_SM75=1)
   set_target_properties(vision_cuda_sm75 PROPERTIES CUDA_ARCHITECTURES "75-real")
   target_link_libraries(vision_cuda_sm75 PUBLIC vision_core CUDA::cudart_static cublas_library)
-  add_executable(basalt-vision-tp2 vision.cpp)
-  target_compile_definitions(basalt-vision-tp2 PRIVATE BASALT_VISION_CUDA)
-  target_link_libraries(basalt-vision-tp2 PRIVATE vision_cuda_sm75)
-  basalt_ship_to_bin(basalt-vision-tp2)
-  if(MSVC)
-    target_link_options(basalt-vision-tp2 PRIVATE "/MANIFEST:EMBED"
-                        "/MANIFESTINPUT:${VISION_ROOT}/src/platform/basalt.exe.manifest")
+  # The sidecar is independent of the card count: one executable per enabled engine target (same sm_75 encoder).
+  if(BASALT_TP2)
+    add_executable(basalt-vision-tp2 vision.cpp)
+    target_compile_definitions(basalt-vision-tp2 PRIVATE BASALT_VISION_CUDA)
+    target_link_libraries(basalt-vision-tp2 PRIVATE vision_cuda_sm75)
+    basalt_ship_to_bin(basalt-vision-tp2)
+    if(MSVC)
+      target_link_options(basalt-vision-tp2 PRIVATE "/MANIFEST:EMBED"
+                          "/MANIFESTINPUT:${VISION_ROOT}/src/platform/basalt.exe.manifest")
+    endif()
+  endif()
+  if(BASALT_TP1)
+    add_executable(basalt-vision-tp1 vision.cpp)
+    target_compile_definitions(basalt-vision-tp1 PRIVATE BASALT_VISION_CUDA)
+    target_link_libraries(basalt-vision-tp1 PRIVATE vision_cuda_sm75)
+    basalt_ship_to_bin(basalt-vision-tp1)
+    if(MSVC)
+      target_link_options(basalt-vision-tp1 PRIVATE "/MANIFEST:EMBED"
+                          "/MANIFESTINPUT:${VISION_ROOT}/src/platform/basalt.exe.manifest")
+    endif()
   endif()
 endif()
 # The image and projector paths arrive on the command line, so this program needs the same manifest as the engine:
