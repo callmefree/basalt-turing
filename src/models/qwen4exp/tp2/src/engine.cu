@@ -78,7 +78,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     int n_pages = ctx_pages + extra_pages;
     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
-    constexpr size_t PF_MARGIN_MIB = 2000;
+    const long long pf_margin_mib = env_int("FNX_PF_MARGIN_MIB", 2000);
+    if (pf_margin_mib < 0) throw std::runtime_error("FNX_PF_MARGIN_MIB: 0 or more, got " + std::to_string(pf_margin_mib));
+    const size_t PF_MARGIN_MIB = (size_t) pf_margin_mib;
     // the prompt path's chunk and pass. NVIDIA default 8192 rows and 4 chunks a pass (owner 11-03); a card whose free VRAM after the weights cannot hold that beside the K/V pool and
     // the rest (UD-Q4_K_XL on 2 x 48 GB keeps ~12 GB) gets the largest of 8192 x 4, 8192 x 2, 4096 x 4, 4096 x 2 that fits. FNX_PF_ROWS / FNX_PF_PASS set by hand are used as given.
     {

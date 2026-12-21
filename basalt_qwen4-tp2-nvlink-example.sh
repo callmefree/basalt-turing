@@ -20,6 +20,7 @@
 #   DRAFT_MODEL        (required when DRAFT=dflash2: path to DF2P .pack)
 #   DRAFT_VOCAB        (draft vocabulary file; defaults to $MTP_DIR/draft_vocab.bin)
 #   SPEC=7             (draft depth, default 7 for dflash2, 3 for mtp)
+#   PF_PASS=2          FNX_PF_PASS; "auto" lets the engine pick rows/pass (FNX_PF_MARGIN_MIB, default 2000)
 #   LOOKUP=15          (n-gram lookup draft depth, default 15)
 #   MAX_CONTEXT=1048576
 #   BATCH=1            server batch slots (default 1; grammar is enforced in batch slots too)
@@ -214,12 +215,14 @@ launch_server() {
     mkdir -p "$(dirname "$ENGINE_LOG")"
     : > "$ENGINE_LOG"
     cd "$BASALT"
+    PF_ENV=()
+    if [ "$PF_PASS" != "auto" ]; then PF_ENV=(FNX_PF_PASS="$PF_PASS"); fi
     nohup env \
         BASALT_TP2_BIN="$ENGINE" \
         BASALT_TP2_GRAMMAR="$GRAMMAR" \
         FNX_SKIP_BAR1_CHECK="$SKIP_BAR1_CHECK" \
         FNX_EXPERT_RAM_GIB="$EXPERT_RAM_GIB" \
-        FNX_PF_PASS="$PF_PASS" \
+        "${PF_ENV[@]}" \
         FNX_PF_HCSPLIT_F16="$PF_HCSPLIT_F16" \
         FNX_PFX_ATTN_I8="$PFX_ATTN_I8" \
         FNX_MTP_EXPERTS="$MTP_EXPERTS" \
