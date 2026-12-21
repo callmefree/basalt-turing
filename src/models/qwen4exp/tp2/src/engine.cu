@@ -123,6 +123,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // (kernel stores into the peer, a full read-back compare on both sides, a flag round trip); any failure leaves the host exchange for the whole run with one line.
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
 #if FNX_NCARD > 1
+    if (combine_f32())
+        throw std::runtime_error("FNX_COMBINE_F32=1 is only supported on a single card (FNX_NCARD=1)");
     bool peer_on = false;
     int peer_parts = 0;
 #if !FNX_HOSTRING && !FNX_HIP
@@ -343,6 +345,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_RING_F32=1 is not supported on a single card (FNX_NCARD=1)");
         if (env_int("FNX_ONEHOP", 1) == 0)
             throw std::runtime_error("FNX_ONEHOP=0 is not supported on a single card (FNX_NCARD=1)");
+        if (c == 0 && combine_f32())
+            std::fprintf(stderr, "fnx: FNX_COMBINE_F32=1: single-card decode combine uses fp32 (no fp16 round-trip)\n");
         b->ring.in = b->ring.ag = b->ring.next_in = b->ring.next_ag = nullptr;
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;

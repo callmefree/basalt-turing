@@ -1457,6 +1457,13 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+#if FNX_NCARD == 1
+    if (combine_f32()) {
+        k_attn_combine<<<dim3(NQH, T), HD, 0, s>>>(qg, acc, mz, out, NQH);
+        ck_launch("attn");
+        return;
+    }
+#endif
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
 #if FNX_NCARD > 1
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1483,6 +1490,13 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
+#if FNX_NCARD == 1
+    if (combine_f32()) {
+        k_attn_combine<<<dim3(NQH, T), HD, 0, s>>>(qg, scratch, mz, out, NQH);
+        ck_launch("attn finish");
+        return;
+    }
+#endif
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
 #if FNX_NCARD > 1
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1680,9 +1694,66 @@ size_t ring_flag_words() { return 0; }
 size_t ring_in_words(int rows) { return NCARD == 1 ? (size_t) 0 : (size_t) 2 * RSTEPS * rows * RCH * 2; }
 size_t ring_ag_words(int rows) { return NCARD == 1 ? (size_t) 0 : (size_t) 2 * rows * N * 2; }
 
+bool combine_f32() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_COMBINE_F32", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_COMBINE_F32: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
+
+#if FNX_NCARD == 1
+// Single-card fp32 MoE combine: vectorized float4 loads with per-row weights in shared memory,
+// exact ring_x fmaf order, no fp16 round-trip, and isfinite check (bit 2) without the RING_MAX ceiling.
+__global__ void __launch_bounds__(64) k_moe_combine(float* __restrict__ x, const float* __restrict__ part,
+                                                    const float* __restrict__ topw, const float* __restrict__ logits,
+                                                    int T, unsigned* err) {
+    static_assert(N % 4 == 0, "k_moe_combine requires N divisible by 4");
+    constexpr int n4 = N / 4;
+    const int t = blockIdx.y, tid = threadIdx.x;
+    __shared__ float sw[TOPK + 1];
+    if (tid < TOPK) sw[tid] = topw[t * TOPK + tid];
+    else if (tid == TOPK) sw[TOPK] = sigm(logits[(size_t) t * (NEXP + 1) + NEXP]);
+    __syncthreads();
+    const float4* p4 = reinterpret_cast<const float4*>(part);
+    float4* x4 = reinterpret_cast<float4*>(x + (size_t) t * N);
+    for (int i4 = blockIdx.x * blockDim.x + tid; i4 < n4; i4 += gridDim.x * blockDim.x) {
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const float w = sw[k];
+            const float4 pv = __ldg(p4 + ((size_t) t * TOPK + k) * n4 + i4);
+            acc.x = fmaf(w, pv.x, acc.x);
+            acc.y = fmaf(w, pv.y, acc.y);
+            acc.z = fmaf(w, pv.z, acc.z);
+            acc.w = fmaf(w, pv.w, acc.w);
+        }
+        const float ws = sw[TOPK];
+        const float4 sv = __ldg(p4 + ((size_t) T * TOPK + t) * n4 + i4);
+        acc.x = fmaf(ws, sv.x, acc.x);
+        acc.y = fmaf(ws, sv.y, acc.y);
+        acc.z = fmaf(ws, sv.z, acc.z);
+        acc.w = fmaf(ws, sv.w, acc.w);
+        if (!(isfinite(acc.x) && isfinite(acc.y) && isfinite(acc.z) && isfinite(acc.w))) atomicOr(err, 2u);
+        x4[i4] = acc;
+    }
+}
+#endif
+
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+#if FNX_NCARD == 1
+    if (combine_f32()) {
+        if (!m.part) return;
+        constexpr int n4 = N / 4;
+        constexpr int gx = (n4 + 63) / 64;
+        k_moe_combine<<<dim3(gx, T), 64, 0, (cudaStream_t) st>>>(x, m.part, m.topw, m.logits, T, r.err);
+        ck_launch("ring_sum (moe combine f32)");
+        return;
+    }
+#endif
 #if FNX_NCARD > 1
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");

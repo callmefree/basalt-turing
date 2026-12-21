@@ -376,6 +376,8 @@ inline void ring_call_check(int call, const char* who) {
     if (call < 0 || call >= RING_CALLS)
         throw std::runtime_error(std::string(who) + ": ring call " + std::to_string(call) + " outside 0.." + std::to_string(RING_CALLS - 1));
 }
+// FNX_COMBINE_F32=1: single-card decode combine in fp32 (default 0: fp16 round-trip in k_ring_a2a + k_att_merge_a2a).
+bool combine_f32();
 // with m.part set, this card's addend is the experts' weighted sum (written into x with the result)
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
 
