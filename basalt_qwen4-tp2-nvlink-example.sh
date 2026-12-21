@@ -10,10 +10,10 @@
 # Paths can be overridden from the environment:
 #   BASALT    this Basalt checkout (default: the directory holding this script)
 #   BASE      required: the directory holding split-native-*.gguf, tokenizer/ and mtp-bf16/
-#   ENGINE    the TP2 executable (default: bin/basalt-tp2)
+#   ENGINE    the engine executable (default: bin/basalt-tp1 for 1 GPU, bin/basalt-tp2 for 2+)
 #
 #   QUANT=iq4nl|iq3s   (default: iq4nl; iq4nl keeps ~1 GiB of experts in RAM at 1M ctx)
-#   VISION=1|0         images on|off (default: 1; the basalt-vision-tp2 sidecar)
+#   VISION=1|0         images on|off (default: 1; the basalt-vision-tp1/tp2 sidecar)
 #   VISION_GPU=0       encoder card: 0 = CPU (default), otherwise a GPU number
 #   GRAMMAR=0|1        grammar enforcement (default: 0, off; set 1 for JSON Schema/tools)
 #   DRAFT=dflash2|mtp|none  (drafter kind, default dflash2)
@@ -25,7 +25,7 @@
 #   BATCH=1            server batch slots (default 1; grammar is enforced in batch slots too)
 #   PORT=8095          API port
 #   HOST=127.0.0.1     API bind address (0.0.0.0 serves the whole LAN)
-#   GPUS=0,1           TP2 cards
+#   GPUS=0,1           GPU list (one GPU, e.g. 0 -> basalt-tp1; two -> basalt-tp2)
 #   CONV_CACHE_MIB=4096
 #   CACHE              config, logs and packs (default: $HOME/.cache/basalt)
 #   THINKING_LOOP_COVERAGE=0.7  repeated-reasoning share that closes thinking (0 = off)
@@ -39,20 +39,28 @@ BASALT="${BASALT:-$(dirname "$SELF")}"
 PY="${PY:-python3}"
 BASE="${BASE:-/path/to/Qwen4-35B-A3B}"
 
-ENGINE="${ENGINE:-$BASALT/bin/basalt-tp2}"
 ENGINE_SHIM="${ENGINE_SHIM:-$BASALT/tools/tp2_engine.py}"
 META_HELPER="${META_HELPER:-$BASALT/tools/tp2_meta_pack.py}"
+
+# One GPU (GPUS=0) runs the single-card engine bin/basalt-tp1; two or more run bin/basalt-tp2.
+GPUS="${GPUS:-0,1}"
+case "$GPUS" in
+  *,*) TP_CARDS=2 ;;
+  *)   TP_CARDS=1 ;;
+esac
+TP_TAG="tp$TP_CARDS"
+ENGINE="${ENGINE:-$BASALT/bin/basalt-$TP_TAG}"
 
 QUANT="${QUANT:-iq4nl}"   # iq4nl | iq3s
 case "$QUANT" in
   iq3s)
     NATIVE="${NATIVE:-$BASE/split-native-iq3s-q8ple.gguf}"
-    MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-iq3s-tp2-nvlink}"
+    MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-iq3s-$TP_TAG-nvlink}"
     DEF_EXPERT_RAM_GIB="0"
     ;;
   iq4nl)
     NATIVE="${NATIVE:-$BASE/split-native-iq4nl-q8ple.gguf}"
-    MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-iq4nl-tp2-nvlink}"
+    MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-iq4nl-$TP_TAG-nvlink}"
     DEF_EXPERT_RAM_GIB="1.0"
     ;;
   *)
@@ -70,7 +78,6 @@ EXPERT_PROFILE="${EXPERT_PROFILE:-$BASE/expert-profile-q4lite-uniform-raw.bin}"
 
 PORT="${PORT:-8095}"
 HOST="${HOST:-127.0.0.1}"
-GPUS="${GPUS:-0,1}"
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
 # Up to the K/V pool's own pages, all routed experts fit in VRAM. Longer contexts reserve a
 # host expert budget up front instead of letting the arena lend the experts later.
@@ -100,7 +107,7 @@ L39_ZERO_HEADS="${FNX_L39_ZERO_HEADS:-1}"
 # Image input uses Basalt's own encoder sidecar and the model's mmproj.
 VISION="${VISION:-1}"
 VISION_GPU="${VISION_GPU:-0}"
-VISION_BIN="${VISION_BIN:-$BASALT/bin/basalt-vision-tp2}"
+VISION_BIN="${VISION_BIN:-$BASALT/bin/basalt-vision-$TP_TAG}"
 VISION_MMPROJ="${VISION_MMPROJ:-$BASE/mmproj-F16.gguf}"
 if [ "$VISION" = 0 ] || [ "$VISION" = off ]; then
     VISION_MODE=""
@@ -114,20 +121,20 @@ else
 fi
 
 CACHE="${CACHE:-$HOME/.cache/basalt}"
-CONFIG="${CONFIG:-$CACHE/qwen4-tp2-$PORT.json}"
-META_PACK="${META_PACK:-$CACHE/qwen4-tp2-$PORT-meta.basalt}"
-ENGINE_LOG_FILE="${ENGINE_LOG_FILE:-$CACHE/qwen4-tp2-$PORT-engine-logpath}"
+CONFIG="${CONFIG:-$CACHE/qwen4-$TP_TAG-$PORT.json}"
+META_PACK="${META_PACK:-$CACHE/qwen4-$TP_TAG-$PORT-meta.basalt}"
+ENGINE_LOG_FILE="${ENGINE_LOG_FILE:-$CACHE/qwen4-$TP_TAG-$PORT-engine-logpath}"
 ENGINE_LOG="$(cat "$ENGINE_LOG_FILE" 2>/dev/null || true)"
-SERVER_LOG="${SERVER_LOG:-$CACHE/qwen4-tp2-$PORT-server.log}"
-PIDFILE="${PIDFILE:-$CACHE/qwen4-tp2-$PORT-server.pid}"
+SERVER_LOG="${SERVER_LOG:-$CACHE/qwen4-$TP_TAG-$PORT-server.log}"
+PIDFILE="${PIDFILE:-$CACHE/qwen4-$TP_TAG-$PORT-server.pid}"
 
 die() { echo "basalt_qwen4-tp2-nvlink: $*" >&2; exit 1; }
 running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
 
 check() {
     mkdir -p "$CACHE"
-    [ -x "$ENGINE" ] || die "TP2 engine missing: $ENGINE (build with -DBASALT_TP2=ON)"
-    [ -x "$ENGINE_SHIM" ] || die "TP2 engine adapter missing: $ENGINE_SHIM"
+    [ -x "$ENGINE" ] || die "engine missing: $ENGINE (build with -DBASALT_TP$TP_CARDS=ON)"
+    [ -x "$ENGINE_SHIM" ] || die "engine adapter missing: $ENGINE_SHIM"
     [ -f "$META_HELPER" ] || die "metadata pack helper missing: $META_HELPER"
     [ -f "$BASALT/serve/server.py" ] || die "Basalt server missing: $BASALT/serve/server.py"
     [ -f "$NATIVE" ] || die "split-native GGUF missing: $NATIVE"
@@ -148,7 +155,7 @@ check() {
             cpu) ;;
             *[!0-9]*) die "VISION: use off, 1 (with VISION_GPU), cpu or a GPU number (got: $VISION_MODE)" ;;
         esac
-        [ -x "$VISION_BIN" ] || die "vision encoder missing: $VISION_BIN (build basalt-vision-tp2)"
+        [ -x "$VISION_BIN" ] || die "vision encoder missing: $VISION_BIN (build basalt-vision-$TP_TAG)"
         [ -f "$VISION_MMPROJ" ] || die "mmproj missing: $VISION_MMPROJ"
     fi
 }
