@@ -1414,7 +1414,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
-size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+size_t att_ring_words() { return NCARD == 1 ? (size_t) 2 : (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
 size_t qsa_flag_words() { return 2 * 256; }
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
@@ -1638,7 +1638,7 @@ __global__ void k_ring_big_out(Ring r, float* x, int T, const unsigned* tagp, in
     }
 }
 
-size_t ring_in_words(int rows) { return (size_t) 2 * RSTEPS * rows * RCH * 2; }
+size_t ring_in_words(int rows) { return NCARD == 1 ? (size_t) 2 * rows * NP : (size_t) 2 * RSTEPS * rows * RCH * 2; }
 size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
 
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {

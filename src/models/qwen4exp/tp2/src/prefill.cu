@@ -856,6 +856,7 @@ __global__ void __launch_bounds__(512) k_pfr_addend(float* __restrict__ x, const
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool own_out = false) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<C, 512, 0, s>>>(x, m->part, m->topw, m->logits, C);
+    if (NCARD == 1) return;   // one card: x already holds the whole addend
 #if FNX_HIP
     if (p.rccl) {
         const RcclApi& api = *(const RcclApi*) p.rc_api;
@@ -1405,7 +1406,7 @@ void Engine::prefill_alloc() {
             own_event(r.fence_ev);
         }
         { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
-        r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
+        if (NCARD > 1) r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
     }
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);

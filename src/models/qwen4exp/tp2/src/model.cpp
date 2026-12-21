@@ -130,7 +130,7 @@ void check_cards() {
 #else
         require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_ARCH);
 #endif
-#if FNX_HOSTRING
+#if FNX_HOSTRING || FNX_NCARD == 1
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
 #else
         const std::string bdf = card_bdf(dev), dir = "/sys/bus/pci/devices/" + bdf;

@@ -8,9 +8,9 @@ namespace fnx {
 // the counts the shapes allow: the query heads (NQH) split evenly, so do the value heads (NVH), every card gets at
 // least one 32-value FF block, and every card is a CUDA peer of every other (the prompt path's attention exchange
 // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
-// head split: NCARD_MAX is the largest count that passes both). 2, 3, 4, 6, 8
+// head split: NCARD_MAX is the largest count that passes both). 1 (single card, T10), 2, 3, 4, 6, 8
 constexpr int NCARD_MAX = 8;
-constexpr bool ncard_ok(int n) { return n >= 2 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
+constexpr bool ncard_ok(int n) { return n >= 1 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
 
 // Value heads in key-head order (index i = k * (NVH / NKH) + s for value head s * NKH + k: a key head's value heads
 // side by side), dealt in n equal runs: card c takes i in [c NVH / n, (c + 1) NVH / n). Its key heads are the ones
@@ -75,7 +75,7 @@ constexpr bool sound(int n) {
     return khead_first(n, 0) == 0 && khead_first(n, n - 1) + khead_count(n, n - 1) == NKH && ff_lo(n, 0) == 0 && ff_hi(n, n - 1) == FF;
 }
 constexpr bool all_sound() {
-    for (int n = 2; n <= NCARD_MAX; ++n)
+    for (int n = 1; n <= NCARD_MAX; ++n)
         if (ncard_ok(n) && !sound(n)) return false;
     return true;
 }
@@ -87,9 +87,9 @@ static_assert(split_check::matches(split_check::K2, split_check::V2, split_check
 static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
 #else
-// Qwen4-35B-A3B: 16 query heads, 32 value heads, FF 512 (16 blocks).  A count must divide both head lists, so 2, 4 and 8 work and 3, 6 do not.
-static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(6),
-              "the q4_lite split supports 2, 4 and 8 cards (16 query and 32 value heads)");
+// Qwen4-35B-A3B: 16 query heads, 32 value heads, FF 512 (16 blocks).  A count must divide both head lists, so 1, 2, 4 and 8 work and 3, 6 do not.
+static_assert(ncard_ok(1) && ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(6),
+              "the q4_lite split supports 1, 2, 4 and 8 cards (16 query and 32 value heads)");
 #endif
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 
