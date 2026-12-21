@@ -25,6 +25,7 @@
 #   BATCH=1            server batch slots (default 1; grammar is enforced in batch slots too)
 #   PORT=8095          API port
 #   HOST=127.0.0.1     API bind address (0.0.0.0 serves the whole LAN)
+#   READY_TIMEOUT=900  seconds to wait for the engine to load the model and answer /v1/status
 #   GPUS=0,1           GPU list (one GPU, e.g. 0 -> basalt-tp1; two -> basalt-tp2)
 #   CONV_CACHE_MIB=4096
 #   CACHE              config, logs and packs (default: $HOME/.cache/basalt)
@@ -78,6 +79,7 @@ EXPERT_PROFILE="${EXPERT_PROFILE:-$BASE/expert-profile-q4lite-uniform-raw.bin}"
 
 PORT="${PORT:-8095}"
 HOST="${HOST:-127.0.0.1}"
+READY_TIMEOUT="${READY_TIMEOUT:-900}"
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
 # Up to the K/V pool's own pages, all routed experts fit in VRAM. Longer contexts reserve a
 # host expert budget up front instead of letting the arena lend the experts later.
@@ -234,7 +236,7 @@ launch_server() {
 }
 
 wait_ready_status() {
-    for i in $(seq 1 180); do
+    for i in $(seq 1 $((READY_TIMEOUT / 2))); do
         running || return 2
         status="$(curl -fsS -m 5 "http://127.0.0.1:$PORT/v1/status" 2>/dev/null || true)"
         if [ -n "$status" ]; then
@@ -263,7 +265,7 @@ wait_ready() {
             rm -f "$PIDFILE"
             die "server stopped during startup"
         fi
-        die "not ready after 6 minutes; see $SERVER_LOG and $ENGINE_LOG"
+        die "not ready after ${READY_TIMEOUT}s; see $SERVER_LOG and $ENGINE_LOG"
     fi
     if [ "${WARMUP:-1}" != 0 ]; then
         "$PY" - "$PORT" "$MODEL_NAME" <<'PYWARM' >/dev/null 2>&1 || true
