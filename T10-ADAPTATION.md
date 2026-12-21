@@ -6,8 +6,8 @@
 ## 1. 项目目标
 
 - 上游 `basalt-turing` 提供 `bin/basalt-tp2` / `bin/basalt-vision-tp2`：Qwen4-35B-A3B 在两张 Turing（sm_75，如 2×2080 Ti 22G）上做张量并行（TP2）的独立引擎，需要 NVLink/PCIe P2P。
-- 本项目目标：把它适配到 fn36 的**单张** Tesla T10（16G，sm_75，与 2080 Ti 同为 TU102 核心）。单卡没有 TP2 的 P2P/NVLink，需要改为单卡单进程执行路径；模型容量也需按 16G 显存重新评估（量化/分层驻留/卸载等）。
-- 第一阶段（本文件当前覆盖）：完成 fork、建分支、评估上游 PR #1，并在 fn36 上把**原版 TP2 目标**（未改逻辑）编译通过，证明 CUDA 12.8 + GCC 13 工具链可用，作为后续单卡改造的基线。
+- 本项目目标：把它适配到 fn36 的**单张** Tesla T10（16G，sm_75，与 2080 Ti 同为 TU102 核心）。单卡没有 TP2 的 P2P/NVLink，需要改为单卡单进程执行路径；模型容量按 16G 显存重新评估（采用 IQ3_XXS 量级）。
+- 本阶段已完成：fork/分支/构建环境（A 路）→ 单卡 `NCARD=1` 最小补丁 + `BASALT_TP1` 目标 + 单卡 launcher（本批）→ PR #1 其余可用提交落地 → 原版与单卡目标均在 fn36 容器内 CPU 编译通过。运行时验证（真跑模型）待模型转换后另行安排。
 
 ## 2. 硬件与运行环境（fn36）
 
@@ -16,7 +16,7 @@
 | 宿主 | fn36（192.168.1.36，hostname T10，Debian 12） |
 | GPU | NVIDIA Tesla T10 16GB，sm_75（TU102），驱动 615.78.08 |
 | 显存现状 | 挖矿 `pearl-miner` 常驻占用约 5503 MiB（**禁止停止**） |
-| 内存 / 磁盘 | RAM 125G；`/workspace` 约 61G 可用 |
+| 内存 / 磁盘 | RAM 125G；`/workspace` 约 42G 可用 |
 | dsh 容器 | 无 GPU 直通（无 nvidia-smi）、无 root、无 nvcc/cmake/ninja/docker socket；gcc 12.2、python 3.11、git 2.39 |
 | 构建方式 | 纯 CPU 编译（nvcc 编译不触碰 GPU），不占矿卡、不改驱动 |
 
@@ -24,22 +24,56 @@
 
 - Fork：`callmefree/basalt-turing`，`fork=true`，`parent=hicaonmb/basalt-turing`；clone 自上游 main `417ca5a`。
 - 分支：`t10-single`（已推送到 fork）。
-- 上游 PR #1（crazyevent，CUDA 12.8 支持）评估：5 个 commit 中仅 `85e243eaa`（TP2 配置放宽到 CUDA 12.8）是**构建硬前置**，已 cherry-pick 到 `t10-single`（提交 `3cbf1e316`）；其余 4 个（转换器张量类型、`reply=` 语义、launcher `HOST=`、文档）为运行时/文档修复，非构建前置，**暂不合并**，待 Muse 看完审计再定。其中 `69dc27480` 与当前 main 在 `sfnx.cpp` 有 1 处冲突（main 已接受 `reply` 键但忽略语义）。
-- 构建：**原版 TP2 目标在 fn36 容器内 CPU 编译成功**（CUDA 12.8.93 + GCC 13.4.0 + CMake 4.5.1 + Ninja 1.13.2），65 步、0 error、0 warning，构建耗时 435s（7m15s）。产物 `bin/basalt-tp2`（30,775,216 B，含 sm_75 cubin）与 `bin/basalt-vision-tp2`（2,342,208 B，含 sm_75 cubin）。详见第 4 节。
-- 单卡适配改造（去 TP2/P2P、单卡执行路径、16G 显存方案）尚未开始。
+- 上游 PR #1（crazyevent，CUDA 12.8 支持）已落地：
+  - commit1 `85e243eaa`（TP2 配置放宽 CUDA 下限到 12.8，构建硬前置）— A 路已 cherry-pick。
+  - commit2 `f390bb022`（转换器把引擎按 float 读取的张量转 F32）— 已 cherry-pick。
+  - commit3 `69dc27480`（`reply=` 键语义 + reply 区间不做 checkpoint）— 已 cherry-pick；与当前 main 在 `sfnx.cpp` 的 1 处冲突按“保留 reply 语义分支”解决。
+  - commit4 `502cb9076`（launcher `HOST=` 绑定地址）— 已 cherry-pick。
+  - commit5 `c5f35250d`（文档）— 未合并。
+- 单卡改造（路线一最小补丁，7 行/5 文件 + 几何守卫）已合入 `t10-single`；构建系统新增 `BASALT_TP1`，产物 `bin/basalt-tp1` / `bin/basalt-vision-tp1`；launcher 支持单卡。
+- 构建：**TP2 与 TP1 目标均在 fn36 容器内 CPU 编译成功**（CUDA 12.8.93 + GCC 13.4.0 + CMake 4.5.1 + Ninja 1.13.2，0 error / 0 warning）。
+- 运行时验证（加载模型、推理）尚未进行，需 fn36 宿主 GPU 环境与转换好的 IQ3_XXS 模型。
 
-## 4. 构建方法（fn36，CPU 编译）
+## 4. 单卡改造实现（路线一）
 
-上游要求 CUDA 13.0.2+ 与 GCC 13+。为在 T10 上用 CUDA 12.8 构建 TP2 目标：
-1. 已 cherry-pick PR #1 的 `85e243eaa`，使 `-DBASALT_TP2=ON` 时 CUDA 下限放宽到 12.8（非 TP2 构建仍要求 13.0.2）。
-2. 用 conda-forge 安装 gcc 13.4.0 + cmake 4.5.1 + ninja 1.13.2（`/workspace/.tmp/toolchain`）与 CUDA 12.8.93 toolkit（`/workspace/.tmp/cudatk`：`nvcc`、cudart、cublas/cublasLt 头与库、cccl/cub/thrust、driver stub）。
-   - 容器无 root、apt 不可用；自带 gcc 12.2 不满足 GCC 13+ 检查；python3 缺 ensurepip 使 `python3 -m venv` 失败 → 统一用 micromamba/conda-forge，无需 root。
-   - 未用 pip venv / CUDA runfile（runfile 约 4.4GB 下载慢，conda cuda-toolkit 约 2GB）。
-3. 配置与构建（`BASALT_PYTHON_ENV=OFF` 跳过 uv 环境；`BUILD_TESTING=OFF`）：
+### 4.1 NCARD=1 最小补丁（5 文件 7 行 + 守卫）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/models/qwen4exp/tp2/src/card_split.hpp` | `ncard_ok(n)` 下限 `n>=2` → `n>=1`；`all_sound()` 从 1 开始校验；q4_lite `static_assert` 加入 `ncard_ok(1)` 并更新注释/文案 |
+| `src/models/qwen4exp/tp2/src/engine.cu` | `onehop` 条件加 `NCARD == 1`（单卡走 a2a 自路径） |
+| `src/models/qwen4exp/tp2/src/kernels.cu` | `att_ring_words()` 在 NCARD=1 返回 2；`ring_in_words(rows)` 在 NCARD=1 返回 `2*rows*NP` |
+| `src/models/qwen4exp/tp2/src/model.cpp` | `check_cards()` 对 `FNX_NCARD==1` 跳过 IOMMU/BAR1 检查（`#if FNX_HOSTRING || FNX_NCARD == 1`） |
+| `src/models/qwen4exp/tp2/src/prefill.cu` | `pf_ring` 本地加数后 `NCARD==1` 早退；`pf_ring_plan` 仅在 `NCARD>1` 构造 |
+| `src/models/qwen4exp/tp2/src/model.hpp` | 文案/static_assert 支持 1 卡（几何无改动） |
+
+### 4.2 构建系统
+
+- 新增 CMake option `BASALT_TP1`（独立于 `BASALT_TP2`，可同时开启）。
+- `src/models/qwen4exp/qwen4exp.cmake`：把 sm_75 引擎构建抽成 `_basalt_add_tp_engine(target, ncard)`；`basalt-tp2` 用 `FNX_NCARD=2`，`basalt-tp1` 用 `FNX_NCARD=1`；内核分片文件按目标名生成（`basalt-tp1_kernels_p*.cu` / `basalt-tp2_kernels_p*.cu`）。
+- `tools/vision/CMakeLists.txt`：`BASALT_TP2 OR BASALT_TP1` 时构建 sm_75 视觉编码器；分别生成 `basalt-vision-tp2` 与 `basalt-vision-tp1`（视觉与卡数无关，两者二进制哈希相同）。
+- `cmake/programs.cmake`：每个 TP 引擎依赖其同名视觉 sidecar。
+
+### 4.3 launcher
+
+- `basalt_qwen4-tp2-nvlink-example.sh`：按 `GPUS` 数量自动选引擎——单卡（如 `GPUS=0`）用 `bin/basalt-tp1` + `bin/basalt-vision-tp1`（`TP_TAG=tp1`），两卡及以上保持 `bin/basalt-tp2` + `bin/basalt-vision-tp2`（双卡默认 `GPUS=0,1` 与行为不变）；config/log 按 `TP_TAG` 分名。
+- 新增 `basalt_qwen4-tp1-example.sh`：单卡默认 wrapper——`GPUS=0`、`QUANT=iq3s`、`MAX_CONTEXT=65536`、`EXPERT_RAM_GIB=4`，其余变量透传。
+
+### 4.4 后续健壮化（路线三，尚未做）
+
+- 用 `if constexpr (NCARD > 1)` 编译掉永不执行的 ring/merge/peer 路径，减少实例与误触发。
+- 清理 `prefill.cu` 中 `[NCARD-1][2]` 零长数组与 0 长度接收缓冲；单卡本地 combine 去除 fp16 往返。
+- `KVP_SLOTS` 13 → 11（q4lite 实际 10 个 attention 层 + 1 个 draft 层）。
+- 运行时需重点验证：`ring_sum`/`ring_async`/`p.ring_sm` 单卡路径、`pf_ring_plan` 跳过后的 prefill 流程、`check_cards` 豁免后的单卡启动、`ring_in_words`/`att_ring_words` 分配边界。
+
+## 5. 构建方法（fn36，CPU 编译）
+
+工具链在 `/workspace/.tmp`：conda-forge `gcc/g++ 13.4.0` + `cmake 4.5.1` + `ninja 1.13.2`（`toolchain/`），CUDA 12.8.93 toolkit（`cudatk/`，含 nvcc、cudart、cublas/cublasLt、cccl、driver stub）。
 
 ```sh
 export PATH=/workspace/.tmp/toolchain/bin:/workspace/.tmp/cudatk/bin:$PATH
-cmake --preset release -DBASALT_MODELS=qwen4exp -DBASALT_TP2=ON \
+cmake --preset release -DBASALT_MODELS=qwen4exp \
+  -DBASALT_TP2=ON -DBASALT_TP1=ON \
   -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=OFF \
   -DCMAKE_C_COMPILER=/workspace/.tmp/toolchain/bin/x86_64-conda-linux-gnu-gcc \
   -DCMAKE_CXX_COMPILER=/workspace/.tmp/toolchain/bin/x86_64-conda-linux-gnu-g++ \
@@ -47,20 +81,58 @@ cmake --preset release -DBASALT_MODELS=qwen4exp -DBASALT_TP2=ON \
   -DCMAKE_CUDA_HOST_COMPILER=/workspace/.tmp/toolchain/bin/x86_64-conda-linux-gnu-g++ \
   -DCUDAToolkit_ROOT=/workspace/.tmp/cudatk
 cmake --build --preset release --target basalt-tp2 basalt-vision-tp2 -j $(nproc)
+cmake --build --preset release --target basalt-tp1 basalt-vision-tp1 -j $(nproc)
 ```
 
-### 4.1 构建结果
+### 5.1 构建结果
 
-- 配置：7.6s（识别 `nvcc 12.8.93`、`GNU 13.4.0`；NVTX off；project CUDA arch 默认 120，TP2/vision-tp2 目标各自设为 `75-real`）。
-- 构建：435s（24 并发，65 步，0 error、0 warning）。
-- 产物：
-  - `bin/basalt-tp2`：30,775,216 B（约 30M），sha256 `2b56cbdd660eb9243804ce6dcdd1648a51d61b91ac18197ff2f8398cf1c76850`；`cuobjdump --list-elf` 含 `basalt-tp2.*.sm_75.cubin`。
-  - `bin/basalt-vision-tp2`：2,342,208 B（约 2.4M），sha256 `b76d531c97731fc70768a901c37d5faa89dfa92ca3173c0f04d098f7bf68f842`；含 `basalt-vision-tp2.*.sm_75.cubin`。
-- `ldd bin/basalt-tp2`：`libcublas.so.12`、`libcublasLt.so.12`、`libcudart.so.12`（均解析到 `/workspace/.tmp/cudatk/lib`）、`libcuda.so.1`（容器内 not found，无 GPU 直通；运行时由 fn36 宿主驱动提供）、`libstdc++.so.6`/`libgcc_s.so.1`（`/workspace/.tmp/cudatk/lib`）、系统 `libm/libc/librt/libpthread/libdl`。
-- `ldd bin/basalt-vision-tp2`：`libstdc++.so.6`/`libgcc_s.so.1` + 系统 libc/libm/libdl（cudart 静态链接）。
-- RUNPATH：`/workspace/.tmp/cudatk/lib:/workspace/.tmp/toolchain/lib`（源码构建默认写入，`BASALT_CUDA_RUNPATH=ON`）。
+| 目标 | 耗时 | 步数 | error/warning | 产物 | 大小 |
+| --- | ---: | ---: | --- | --- | ---: |
+| `basalt-tp2` + `basalt-vision-tp2` | 435s（7m15s） | 65 | 0 / 0 | `bin/basalt-tp2` | 30,775,216 B |
+| | | | | `bin/basalt-vision-tp2` | 2,342,208 B |
+| `basalt-tp1` + `basalt-vision-tp1` | 444s（7m24s） | 23 | 0 / 0 | `bin/basalt-tp1` | 30,778,168 B |
+| | | | | `bin/basalt-vision-tp1` | 2,342,208 B |
 
-## 5. 红线（必须遵守）
+- `basalt-tp1` sha256：`67bafcfc662c08c447a7dc9bd127acdd2d344bb0c2a598f1f5f817832c768ca5`；含 `basalt-tp1.*.sm_75.cubin`。
+- `basalt-vision-tp1` 与 `basalt-vision-tp2` 哈希相同（`b76d531c...`），均含 sm_75 cubin（视觉与卡数无关）。
+- `ldd bin/basalt-tp1`：`libcublas.so.12`、`libcublasLt.so.12`、`libcudart.so.12`（解析到 `/workspace/.tmp/cudatk/lib`）、`libcuda.so.1`（容器内 not found，运行时由 fn36 宿主驱动提供）、conda `libstdc++.so.6`/`libgcc_s.so.1` + 系统 `libm/libc/librt/libpthread/libdl`。
+- RUNPATH：`/workspace/.tmp/cudatk/lib:/workspace/.tmp/toolchain/lib`（源码构建默认 `BASALT_CUDA_RUNPATH=ON`）。
+
+## 6. IQ3_XXS 量化决定与显存账摘要
+
+用户拍板：模型走 **IQ3_XXS 量级**（IQ4_NL 专家总量 16.875 GiB，单卡 16G 装不下）。引擎已支持 `T_IQ3_XXS` 的 decode/prefill kernel（`model.cpp` 类型白名单、`moe_mma.cu`、`moe.cuh`、`gguf.cpp` 块尺寸 `{256, 98}`）。
+
+### 6.1 专家字节数（q4lite：NL=40, NEXP=256, FF=512, N=2048）
+
+- 块尺寸（`gguf.cpp`）：IQ3_XXS = 256 权重 / 98 B（3.0625 bpw）；Q4_0 = 32 权重 / 18 B（4.5 bpw）。
+- 每专家权重 = gate+up+down = 3 × 512 × 2048 = 3,145,728。
+- 转换器默认（`--down-type q4_0`：gate/up 保留 IQ3_XXS，down 重定量 Q4_0）：
+  - gate+up：2,097,152 权重 → 8192×98 = 802,816 B（0.766 MiB）
+  - down：1,048,576 权重 → 32768×18 = 589,824 B（0.5625 MiB）
+  - 每专家 = 1,392,640 B（1.328 MiB）；10240 专家合计 **13.281 GiB**（14.26 GB）。
+- 若 `--down-type keep`（全 IQ3_XXS）：每专家 1,204,224 B（1.148 MiB），合计 **11.484 GiB**（需运行时验证 IQ3_XXS down 路径）。
+- 对比：IQ4_NL 专家 16.875 GiB。
+
+### 6.2 固定开销与 KV（B 路审计值，单卡 16G）
+
+- 固定：稠密 Q8_0 + 复制项 ≈ 2.385 GiB；DFlash2 ≈ 0.396 GiB；`PF_MARGIN_MIB=2000` ≈ 1.953 GiB → 合计 **≈ 4.734 GiB**。
+- int8 KV 每 token：13 slots = 14,976 B；11 slots（裁掉 2 个未用槽）= 12,672 B。
+- KV 占用：32K = 0.457/0.387 GiB；64K = 0.914/0.773 GiB；262K = 3.656/3.094 GiB；1M = 14.625/12.375 GiB（16G 不可能）。
+
+### 6.3 显存预算（可用显存按 15.5 GiB 估，需实测）
+
+- 16G 独占：专家+KV 可用 ≈ 15.5 − 4.734 = **10.766 GiB**。
+  - 64K：KV 0.914 → 专家 VRAM ≤ 9.85 → 需 offload **≈ 3.43 GiB（约 2644 专家 / 26%）**。
+  - 32K：KV 0.457 → 需 offload ≈ 2.97 GiB（约 22%）。
+  - 262K：KV 3.656 → 需 offload ≈ 6.17 GiB（约 46%）。
+  - 1M：KV 单项 14.6 GiB > 预算，不可行。
+- 与挖矿共存（预算 10 GiB）：专家+KV 可用 ≈ 10 − 4.734 = **5.266 GiB**。
+  - 64K：需 offload ≈ 8.93 GiB（约 67%）；32K：≈ 8.46 GiB（约 63%）。
+- 若用 `--down-type keep`（专家 11.484 GiB）：16G 64K 仅需 offload ≈ 1.63 GiB（约 12%）；10G 64K ≈ 7.13 GiB（约 54%）。
+- 以上为按常量/块尺寸的静态估算；实际可用显存、真实模型张量大小与 offload 命中率需在 fn36 宿主机实测（`nvidia-smi`/`cudaMemGetInfo`）。
+- 单卡 launcher 默认：`QUANT=iq3s`、`MAX_CONTEXT=65536`、`EXPERT_RAM_GIB=4`（16G 独占）；10G 共存形态需按上表调大 `EXPERT_RAM_GIB`（约 9）。
+
+## 7. 红线（必须遵守）
 
 - **不停矿**：`pearl-miner` 保持运行，不释放其显存。
 - **不改 GPU 调校**：不改风扇/功耗/频率/电压曲线。
