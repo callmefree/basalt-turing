@@ -483,6 +483,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
         for (int l = 0, slot = 0; l < NL; ++l)
             if (is_attn(l)) {
+                if (slot >= KVP_SLOTS - 1)
+                    throw std::runtime_error("kv pool: attention layer slot exceeds KVP_SLOTS - 1 (last slot is reserved for mtp)");
                 b->kc[l] = b->pool + (size_t) slot * kvp_slot(c);
                 b->vc[l] = b->kc[l] + kv_halves;
                 b->qsa_pooled[l] = b->kc[l] + 2 * kv_halves;
