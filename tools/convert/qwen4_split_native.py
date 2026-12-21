@@ -13,7 +13,13 @@ What it does:
   4. Ensures dense projections (attn_*, ssm_*, *_shexp, ple_key/value, output.weight, token_embd.weight) are Q8_0
      (leaving indexer.q_proj/k_proj as BF16) and the tensors the engine reads as floats (the routers, ple_conv1d,
      ssm_alpha/beta and hc_*_inject) as F32.
-  5. Requantizes blk.*.ffn_down_exps.weight to Q4_0 (leaving gate_exps / up_exps in their source type, e.g. IQ4_NL).
+  5. Requantizes blk.*.ffn_down_exps.weight to Q4_0 when --down-type q4_0 (default); --down-type keep leaves down in
+     its source type (e.g. GSQ-RCO's mixed IQ3_S/IQ2_S/IQ3_XXS/Q4_K).
+  5b. Expert tensors (ffn_gate_exps / ffn_up_exps / ffn_down_exps) whose GGML type is not in the engine whitelist
+     (Q4_K, Q5_K, Q5_1, Q8_0, Q4_0, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S) are dequantized and re-encoded to Q4_0 by
+     default (--unsupported-expert-type q4_0), so mixed-precision files such as GSQ-RCO IQ3_XXS (IQ2_XXS/IQ2_XS/IQ1_M
+     experts) load; --unsupported-expert-type error stops instead. Whitelisted expert types keep their source type.
+     The re-encoded tensor names are printed.
   6. Appends per_layer_token_embd.weight from --ple-gguf (or shard 2 if --ple-gguf is omitted).
 """
 from __future__ import annotations
@@ -55,6 +61,11 @@ F32_SUFFIXES = (
     "hc_attn_inject.weight", "hc_ffn_inject.weight",
     "ssm_alpha.weight", "ssm_beta.weight", "ple_conv1d.weight",
 )
+# The routed-expert GGML types the tp2 engine loads (src/models/qwen4exp/tp2/src/model.cpp check_supported()).
+SUPPORTED_EXPERT_TYPES = frozenset({
+    Q.Q4_K, Q.Q5_K, Q.Q5_1, Q.Q8_0, Q.Q4_0, Q.IQ4_NL, Q.IQ4_XS, Q.IQ3_S, Q.IQ3_XXS, Q.IQ2_S,
+})
+EXPERT_SUFFIXES = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
 
 
 def dequant_2d(data: np.ndarray, ttype: Q, shape) -> np.ndarray:
@@ -100,8 +111,14 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="output split-native single-file GGUF")
     ap.add_argument("--lr", type=int, default=LR_TARGET, help="padded HC low_rank (default 288)")
     ap.add_argument("--down-type", choices=("q4_0", "keep"), default="q4_0",
-                    help="requantize blk.*.ffn_down_exps.weight to Q4_0 (default) or keep source")
+                    help="requantize blk.*.ffn_down_exps.weight to Q4_0 (default) or keep source type")
+    ap.add_argument("--unsupported-expert-type", choices=("q4_0", "error"), default="q4_0",
+                    help="expert tensors (ffn_gate_exps/ffn_up_exps/ffn_down_exps) whose GGML type is not in the engine "
+                         "whitelist (Q4_K, Q5_K, Q5_1, Q8_0, Q4_0, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S): q4_0 (default) "
+                         "dequantizes and re-encodes them to Q4_0; error stops the conversion. Whitelisted expert types "
+                         "keep their source type. --down-type q4_0 still applies to every ffn_down_exps tensor first")
     a = ap.parse_args()
+    reencoded: list[tuple[str, str, int, int, int]] = []
 
     r = gguf.GGUFReader(a.gguf)
     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
@@ -148,6 +165,20 @@ def main() -> int:
             w.add_tensor(name, np.asarray(q4).reshape(ne2, ne1, row_b), raw_dtype=Q.Q4_0)
             return
 
+        if name.endswith(EXPERT_SUFFIXES) and ttype not in SUPPORTED_EXPERT_TYPES:
+            if a.unsupported_expert_type == "error":
+                raise SystemExit(f"{name}: expert tensor type {ttype.name} is not supported by the engine; "
+                                 "pass --unsupported-expert-type q4_0 to re-encode it")
+            ne0 = int(shape[0])
+            ne1 = int(shape[1]) if len(shape) > 1 else 1
+            ne2 = int(shape[2]) if len(shape) > 2 else 1
+            flat = gguf.quants.dequantize(np.asarray(data).reshape(-1), ttype).astype(np.float32)
+            q4 = gguf.quants.quantize(np.ascontiguousarray(flat.reshape(ne2 * ne1, ne0)), Q.Q4_0)
+            row_b = (ne0 // 32) * 18
+            reencoded.append((name, ttype.name, ne0, ne1, ne2))
+            w.add_tensor(name, np.asarray(q4).reshape(ne2, ne1, row_b), raw_dtype=Q.Q4_0)
+            return
+
         want_q8 = (name in Q8_EXACT or name.endswith(Q8_SUFFIXES)) and ttype != Q.Q8_0
         if want_q8:
             mat = dequant_2d(data, ttype, shape)
@@ -180,6 +211,11 @@ def main() -> int:
             add_one(t.name, t.data, t.tensor_type, t.shape)
         if (idx + 1) % 64 == 0:
             print(f"processed {idx + 1}/{len(r.tensors)} tensors...", flush=True)
+
+    if reencoded:
+        print(f"re-encoded {len(reencoded)} expert tensors of unsupported type to Q4_0:", flush=True)
+        for name, tname, ne0, ne1, ne2 in reencoded:
+            print(f"  {name}: {tname} -> Q4_0 ({ne0}x{ne1}x{ne2})", flush=True)
 
     ple_reader = None
     if a.ple_gguf:
