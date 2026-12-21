@@ -161,3 +161,12 @@ cmake --build --preset release --target basalt-tp1 basalt-vision-tp1 -j $(nproc)
 - **MTP 标记**：`qwen4_mtp_lr288` 拷贝的 `experts.txt` 是过期 Q8_0 标记（`gu_type 8`）；实际文件是 `experts-q4_0.bin`，测 MTP 时必须带 `FNX_MTP_EXPERTS=q4_0`（launcher 默认 `MTP_EXPERTS=q4_0` 已导出）。
 - **首测配置（tp1 wrapper 默认）**：`PFX_ATTN_I8=0`（保留 sm_75 保护）、`PF_PASS=2`、`CONV_CACHE_MIB=0`、`VISION=0`、`GRAMMAR=0`、`DRAFT=none`；草稿按 `none → mtp(SPEC=3) → dflash2` 递进测速；`temperature=0`，丢弃预热轮。
 - **已知非阻断优化项**（agy 健壮化报告）：单卡 `peer_on` 假阳性白占约 148–293 MiB（另有 `ring.pk` 256 KiB 死 VRAM）；`moe_down` 在单卡 512 宽走通用 `k_moe_down` 回退（可补快速路径）。DFlash2/MTP 单卡原生兼容 sm_75。
+
+## 9. N 批复测：批 1 + 批 2 + PF 扫参（2026-12-21，6300MHz，64K，DFlash2）
+
+- **批 1（单卡死通信缓冲裁剪）+ 批 2（FNX_Q4LITE KVP_SLOTS 13→11）控制组 A**（`PF_PASS=2`、`EXPERT_RAM_GIB=4`）：decode **60.4 tok/s**、prefill 1984.5 tok/s、offload **3766/10240（5.2 GiB）**、VRAM free 308 MiB、K/V 自持 111 页 / 最多 220224 positions。相比 G 批（旧二进制 60.0 / 1979.9 / offload 3994 5.5 GiB / K/V 94 页 165888 positions）：批 1 的 ~293 MiB 体现为 VRAM short 1237→943 MiB、offload −228 专家（−0.3 GiB）；批 2 的 KV 节省体现为 KV 容量增加（自持页 94→111、可借槽位置 165888→220224），未进一步减少 offload。
+- **`PF_MARGIN_MIB` 原本是编译期常量（2000）**，且 launcher 总是导出 `FNX_PF_PASS`，引擎的 pf_rows/pf_pass 自动挑选（唯一使用该余量的路径）被跳过。新增：`FNX_PF_MARGIN_MIB` 环境变量（默认 2000）；launcher `PF_PASS=auto` 时不导出 `FNX_PF_PASS`，让引擎自动挑选。
+- **配置 B**（`PF_PASS=auto`、`FNX_PF_MARGIN_MIB=1024`、`EXPERT_RAM_GIB=3`）：引擎自动挑选 **4096 rows × 2 chunks**（free-after-arena 2389 MiB < 最小档 1112 MiB + KV 1457 MiB + 余量，故取最小档）；offload **2643/10240（3.8 GiB）**，decode **61.3 tok/s**，prefill 1910.8 tok/s。
+- **配置 C**（MTP SPEC=3，其余同 B）：decode **60.6 tok/s**，接受率 **177/418 = 42.3%**（Strata 历史 73%），prefill 1901.8 tok/s，offload 2806（4.0 GiB）。
+- 说明：本机 free-after-arena（2389 MiB）下，1024 与 2000 两种余量都会落到最小档 4096×2，余量本身未改变选择；B 相对 A 的收益来自自动挑选 4096×2（prefill 缓冲 3028→1112 MiB）与 `EXPERT_RAM_GIB=3`，代价是 prefill 约 −3.7%。
+- 报告：`/workspace/.tmp/muse-5a/basalt1221n-retest/report.md`。
