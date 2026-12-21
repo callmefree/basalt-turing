@@ -316,19 +316,24 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
     if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
 }
 
-// Fast Q4_0 down for ffs == 256 (nb = 8 blocks/row): 4 lanes/row (64 rows/block), weights loaded once
-// into registers via streaming __ldcs, activation g_moe_hq read via __ldg from L1, zero dn_part SMEM,
-// and 2-step warp shuffle reduction across the 4 lanes.
-template <int TT>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down_q4_0_4l(
+// Fast Q4_0 down for block-32 rows with LPR * 2 blocks/row: LPR=4 for ffs == 256 (nb = 8, 64 rows/block),
+// LPR=8 for ffs == 512 (nb = 16, 32 rows/block). Weights are loaded once into registers via streaming __ldcs
+// (2 blocks/lane in both layouts), activation g_moe_hq is read via __ldg from L1, zero dn_part SMEM, and
+// warp-shuffle reduction across the LPR lanes.
+template <int TT, int LPR>
+__device__ __forceinline__ void moe_down_q4_0_stage(
     MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs, float* __restrict__ out) {
+    static_assert(LPR == 4 || LPR == 8, "LPR must be 4 (ffs=256) or 8 (ffs=512)");
+    static_assert(DN_THREADS % LPR == 0, "DN_THREADS must be divisible by LPR");
+    constexpr int rpb = DN_THREADS / LPR;
+    constexpr int shift = LPR == 4 ? 2 : 3;
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
     if (threadIdx.x < (int) (sizeof(Job) / 4))
         reinterpret_cast<int*>(&jb)[threadIdx.x] = reinterpret_cast<const int*>(jobs + ji)[threadIdx.x];
     __syncthreads();
-    const int n = jb.n, rpb = DN_THREADS / 4, r = threadIdx.x >> 2, u2 = threadIdx.x & 3;
+    const int n = jb.n, r = threadIdx.x >> shift, u2 = threadIdx.x & (LPR - 1);
     const int row = blockIdx.x * rpb + r;
     const bool live = row < w.nrows;
     float dw0 = 0.f, dw1 = 0.f;
@@ -392,25 +397,43 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q4_0_4l(
         const float2 ds1 = __half22float2(__ldg(&hy1->ds));
 
         float val = dw0 * ((float) s0 * ds0.x - 8.0f * ds0.y) + dw1 * ((float) s1 * ds1.x - 8.0f * ds1.y);
+        if constexpr (LPR >= 8) val += __shfl_xor_sync(0xffffffffu, val, 4);
         val += __shfl_xor_sync(0xffffffffu, val, 2);
         val += __shfl_xor_sync(0xffffffffu, val, 1);
         if (live && u2 == 0) out[(size_t) jb.out[j] * w.nrows + row] = val;
     }
 }
 
-// Fast IQ4_NL down for ffs == 256 (nb = 8 blocks/row): 4 lanes/row (64 rows/block), weights loaded once
-// into registers via streaming __ldcs and unpacked with get_int_from_table_16, activation g_moe_hq read
-// via __ldg from L1, zero dn_part SMEM, and 2-step warp shuffle reduction across the 4 lanes.
 template <int TT>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down_iq4_nl_4l(
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_q4_0_4l(
     MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs, float* __restrict__ out) {
+    moe_down_q4_0_stage<TT, 4>(w, jobs, njobs, out);
+}
+
+template <int TT>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_q4_0_8l(
+    MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs, float* __restrict__ out) {
+    moe_down_q4_0_stage<TT, 8>(w, jobs, njobs, out);
+}
+
+// Fast IQ4_NL down for block-32 rows with LPR * 2 blocks/row: LPR=4 for ffs == 256 (nb = 8, 64 rows/block),
+// LPR=8 for ffs == 512 (nb = 16, 32 rows/block). Weights are loaded once into registers via streaming __ldcs
+// and unpacked with get_int_from_table_16, activation g_moe_hq is read via __ldg from L1, zero dn_part SMEM,
+// and warp-shuffle reduction across the LPR lanes.
+template <int TT, int LPR>
+__device__ __forceinline__ void moe_down_iq4_nl_stage(
+    MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs, float* __restrict__ out) {
+    static_assert(LPR == 4 || LPR == 8, "LPR must be 4 (ffs=256) or 8 (ffs=512)");
+    static_assert(DN_THREADS % LPR == 0, "DN_THREADS must be divisible by LPR");
+    constexpr int rpb = DN_THREADS / LPR;
+    constexpr int shift = LPR == 4 ? 2 : 3;
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
     if (threadIdx.x < (int) (sizeof(Job) / 4))
         reinterpret_cast<int*>(&jb)[threadIdx.x] = reinterpret_cast<const int*>(jobs + ji)[threadIdx.x];
     __syncthreads();
-    const int n = jb.n, rpb = DN_THREADS / 4, r = threadIdx.x >> 2, u2 = threadIdx.x & 3;
+    const int n = jb.n, r = threadIdx.x >> shift, u2 = threadIdx.x & (LPR - 1);
     const int row = blockIdx.x * rpb + r;
     const bool live = row < w.nrows;
     float dw0 = 0.f, dw1 = 0.f;
@@ -479,10 +502,23 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_iq4_nl_4l(
         const float d81 = __low2float(__ldg(&hy1->ds));
 
         float val = (dw0 * d80) * (float) s0 + (dw1 * d81) * (float) s1;
+        if constexpr (LPR >= 8) val += __shfl_xor_sync(0xffffffffu, val, 4);
         val += __shfl_xor_sync(0xffffffffu, val, 2);
         val += __shfl_xor_sync(0xffffffffu, val, 1);
         if (live && u2 == 0) out[(size_t) jb.out[j] * w.nrows + row] = val;
     }
+}
+
+template <int TT>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_iq4_nl_4l(
+    MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs, float* __restrict__ out) {
+    moe_down_iq4_nl_stage<TT, 4>(w, jobs, njobs, out);
+}
+
+template <int TT>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_iq4_nl_8l(
+    MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs, float* __restrict__ out) {
+    moe_down_iq4_nl_stage<TT, 8>(w, jobs, njobs, out);
 }
 
 // PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
@@ -720,6 +756,24 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
                     else k_moe_down_iq4_nl_4l<16><<<grid4, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
                 }
                 return;
+            }
+            // Guarded by DN_MAXB >= 16 so TP2 (FF_CARD_MAX = 256, DN_MAXB = 8) never instantiates the 8-lane kernels.
+            if constexpr (DN_MAXB >= 16) {
+                if (w.ncols == 512) {
+                    if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
+                    k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+                    const dim3 grid8((w.nrows + DN_THREADS / 8 - 1) / (DN_THREADS / 8), njobs_max);
+                    if constexpr (TA == T_Q4_0) {
+                        if (T <= 4) k_moe_down_q4_0_8l<4><<<grid8, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
+                        else if (T <= 8) k_moe_down_q4_0_8l<8><<<grid8, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
+                        else k_moe_down_q4_0_8l<16><<<grid8, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
+                    } else {
+                        if (T <= 4) k_moe_down_iq4_nl_8l<4><<<grid8, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
+                        else if (T <= 8) k_moe_down_iq4_nl_8l<8><<<grid8, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
+                        else k_moe_down_iq4_nl_8l<16><<<grid8, DN_THREADS, 0, s>>>(w, jobs, njobs, out);
+                    }
+                    return;
+                }
             }
         }
         const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
