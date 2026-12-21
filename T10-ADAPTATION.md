@@ -94,13 +94,14 @@ cmake --build --preset release --target basalt-tp1 basalt-vision-tp1 -j $(nproc)
 | | | | | `bin/basalt-vision-tp1` | 2,342,208 B |
 
 - `basalt-tp1` sha256：`67bafcfc662c08c447a7dc9bd127acdd2d344bb0c2a598f1f5f817832c768ca5`；含 `basalt-tp1.*.sm_75.cubin`。
+- `EC_POOLS=16` 修改后重建 `basalt-tp1`：431s、20 步、0 error/0 warning，产物 30,786,360 B，sha256 `a10f03dc1a04436402a3cad420ecb360861fa11da2c3ed3943be90f608a6cc3e`（取代上面 67bafcfc 的旧构建）。
 - `basalt-vision-tp1` 与 `basalt-vision-tp2` 哈希相同（`b76d531c...`），均含 sm_75 cubin（视觉与卡数无关）。
 - `ldd bin/basalt-tp1`：`libcublas.so.12`、`libcublasLt.so.12`、`libcudart.so.12`（解析到 `/workspace/.tmp/cudatk/lib`）、`libcuda.so.1`（容器内 not found，运行时由 fn36 宿主驱动提供）、conda `libstdc++.so.6`/`libgcc_s.so.1` + 系统 `libm/libc/librt/libpthread/libdl`。
 - RUNPATH：`/workspace/.tmp/cudatk/lib:/workspace/.tmp/toolchain/lib`（源码构建默认 `BASALT_CUDA_RUNPATH=ON`）。
 
 ## 6. IQ3_XXS 量化决定与显存账摘要
 
-用户拍板：模型走 **IQ3_XXS 量级**（IQ4_NL 专家总量 16.875 GiB，单卡 16G 装不下）。引擎已支持 `T_IQ3_XXS` 的 decode/prefill kernel（`model.cpp` 类型白名单、`moe_mma.cu`、`moe.cuh`、`gguf.cpp` 块尺寸 `{256, 98}`）。
+用户拍板：模型走 **IQ3_XXS 量级**（IQ4_NL 专家总量 16.875 GiB，单卡 16G 装不下）。实际选型为 **ISTA-DASLab GSQ-RCO IQ3_XXS**（每张量混合精度，见 6.4）。引擎已支持 `T_IQ3_XXS` 的 decode/prefill kernel（`model.cpp` 类型白名单、`moe_mma.cu`、`moe.cuh`、`gguf.cpp` 块尺寸 `{256, 98}`）。
 
 ### 6.1 专家字节数（q4lite：NL=40, NEXP=256, FF=512, N=2048）
 
@@ -121,16 +122,28 @@ cmake --build --preset release --target basalt-tp1 basalt-vision-tp1 -j $(nproc)
 
 ### 6.3 显存预算（可用显存按 15.5 GiB 估，需实测）
 
+- 按 GSQ-RCO IQ3_XXS + 方案 B 后专家 **12.902 GiB**（见 6.4）：
 - 16G 独占：专家+KV 可用 ≈ 15.5 − 4.734 = **10.766 GiB**。
-  - 64K：KV 0.914 → 专家 VRAM ≤ 9.85 → 需 offload **≈ 3.43 GiB（约 2644 专家 / 26%）**。
-  - 32K：KV 0.457 → 需 offload ≈ 2.97 GiB（约 22%）。
-  - 262K：KV 3.656 → 需 offload ≈ 6.17 GiB（约 46%）。
+  - 64K：KV 0.914 → 专家 VRAM ≤ 9.85 → 需 offload **≈ 3.05 GiB（约 2350 专家 / 23%）**。
+  - 32K：KV 0.457 → 需 offload ≈ 2.59 GiB（约 20%）。
+  - 262K：KV 3.656 → 需 offload ≈ 5.79 GiB（约 44%）。
   - 1M：KV 单项 14.6 GiB > 预算，不可行。
 - 与挖矿共存（预算 10 GiB）：专家+KV 可用 ≈ 10 − 4.734 = **5.266 GiB**。
-  - 64K：需 offload ≈ 8.93 GiB（约 67%）；32K：≈ 8.46 GiB（约 63%）。
-- 若用 `--down-type keep`（专家 11.484 GiB）：16G 64K 仅需 offload ≈ 1.63 GiB（约 12%）；10G 64K ≈ 7.13 GiB（约 54%）。
+  - 64K：需 offload ≈ 8.55 GiB（约 65%）；32K：≈ 8.09 GiB（约 61%）。
+- 对照：纯 IQ3_XXS（无混合类型）专家 11.484 GiB，16G 64K offload ≈ 1.63 GiB；GSQ 原样（不可加载）11.277 GiB；IQ4_NL 16.875 GiB。
 - 以上为按常量/块尺寸的静态估算；实际可用显存、真实模型张量大小与 offload 命中率需在 fn36 宿主机实测（`nvidia-smi`/`cudaMemGetInfo`）。
 - 单卡 launcher 默认：`QUANT=iq3s`、`MAX_CONTEXT=65536`、`EXPERT_RAM_GIB=4`（16G 独占）；10G 共存形态需按上表调大 `EXPERT_RAM_GIB`（约 9）。
+
+### 6.4 GSQ-RCO IQ3_XXS 混合类型与转换器方案 B
+
+- GSQ-RCO IQ3_XXS 主干（15,537,914,144 B，SHA `6c9edd5e…b033`）是**每张量混合精度**：路由专家类型包含 IQ3_S/IQ2_S/IQ3_XXS/Q4_K（引擎白名单内）以及 **IQ2_XXS / IQ2_XS / IQ1_M**（引擎不支持）。
+- 引擎 `check_supported()` 白名单 = `{Q4_K, Q5_K, Q5_1, Q8_0, Q4_0, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S}`；GSQ 中有 **22 个 expert 张量**不在白名单（gate/up 20 个：层 0,1,2,4,5,9,12,14,22,26；down 2 个：层 1 IQ2_XXS、层 2 IQ2_XS）。
+- **方案 B（已实现于 `tools/convert/qwen4_split_native.py`）**：对 expert 张量（`ffn_gate_exps/ffn_up_exps/ffn_down_exps`）类型不在白名单内时，dequant → 现有 `basalt_quants` quantizer 重编码为 **Q4_0**；白名单内保持源类型。新增开关 `--unsupported-expert-type {q4_0,error}`（默认 `q4_0`；`error` 遇到不支持类型直接报错），并打印被重编码的张量清单。`--down-type` 仍作用于 `ffn_down_exps`（本模型用 `--down-type keep` 保留 GSQ 原生 down 精度，仅层 1/2 走方案 B）。
+- 结果：routed experts **12.902 GiB**（13.804 GB），split-native 约 **28.5 GB**；PLE 用宿主 `Qwen4-35B-A3B-PLE-Q4.gguf`（IQ4_NL，11.52 GB，SHA `2d98fe1c…2c60`）经 `--ple-gguf` 追加。
+- 产物输出目录：`/workspace/basalt-models/out/GSQ-IQ3_XXS/`（split-native、mtp rt、dflash pack、expert profile、`tokenizer`、draft_vocab、`tp2-meta.basalt`，meta name `qwen4-35b-a3b-gsq-iq3xxs-tp1`）。
+- 正式转换（2026-12-21 17:06–17:21，894s）：`split-native-gsq-iq3xxs-q8ple.gguf` **28,530,508,160 B**（28.531 GB / 26.571 GiB）；911 源张量 → 1022 输出张量；120 个 expert 张量全部在白名单内（直方图 IQ3_S 66 / Q4_0 22 / IQ2_S 22 / IQ3_XXS 10）；22 个不支持源类型全部重编码为 Q4_0；expert 总字节 13,853,786,112 B = **12.9023 GiB**。
+- 验收（不占 GPU）：张量数/名字/形状/类型与预期 0 偏差；保留张量字节一致、重编码样本与同路径重算字节完全一致、Q8 样本反量化误差 0.66%、PLE 前缀一致、文件尾对齐 16 B。
+- 混合精度池化：40 层产生 **11 种** `(gu_e_stride, down_e_stride)` 组合（超过原 `EC_POOLS=4`）；已将 `model.hpp` 的 `EC_POOLS` 提到 **16** 并重建 `bin/basalt-tp1`（每个池仍保留 256 槽位底线；单层小池不 offload）。
 
 ## 7. 红线（必须遵守）
 
@@ -140,3 +153,11 @@ cmake --build --preset release --target basalt-tp1 basalt-vision-tp1 -j $(nproc)
 - **构建只吃 CPU**：nvcc/g++ 编译不占用 GPU；本阶段不运行引擎、不加载模型到显存。
 - **凭据保护**：GitHub 凭据仅引用文件位置，不打印、不写入 URL/配置/日志。
 - **单写者**：本仓库只有本会话（owner）可写；其他会话只读审计，不抢文件。
+
+## 8. G 批首测注意（单卡）
+
+- **gpu-mode**：`basalt_qwen4-tp2-nvlink-example.sh` 的 write_config 仅在 GPU 列表 ≥2 卡时写 `"gpu-mode": "tensor"`；单卡 `GPUS=0` 不再写（`serve/engine/vision.py` 对单卡 + gpu-mode 直接报错）。
+- **环境变量雷区（单卡不要设）**：`FNX_ONEHOP=0`、`FNX_RING_F32=1`、`FNX_PEER=0`、`FNX_PF_RING_SM=1` 会触发负偏移/0 字节分配越界；保持默认 `onehop=true`。
+- **MTP 标记**：`qwen4_mtp_lr288` 拷贝的 `experts.txt` 是过期 Q8_0 标记（`gu_type 8`）；实际文件是 `experts-q4_0.bin`，测 MTP 时必须带 `FNX_MTP_EXPERTS=q4_0`（launcher 默认 `MTP_EXPERTS=q4_0` 已导出）。
+- **首测配置（tp1 wrapper 默认）**：`PFX_ATTN_I8=0`（保留 sm_75 保护）、`PF_PASS=2`、`CONV_CACHE_MIB=0`、`VISION=0`、`GRAMMAR=0`、`DRAFT=none`；草稿按 `none → mtp(SPEC=3) → dflash2` 递进测速；`temperature=0`，丢弃预热轮。
+- **已知非阻断优化项**（agy 健壮化报告）：单卡 `peer_on` 假阳性白占约 148–293 MiB（另有 `ring.pk` 256 KiB 死 VRAM）；`moe_down` 在单卡 512 宽走通用 `k_moe_down` 回退（可补快速路径）。DFlash2/MTP 单卡原生兼容 sm_75。
