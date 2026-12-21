@@ -17,7 +17,41 @@ constexpr int RR_THREADS = 256, RR_WPR = 2, RR_ROWS = RR_THREADS / 32 / RR_WPR; 
 // expert pointing back at RAM. The hand goes round the pool's slots past its lent ones. list: how many took a slot,
 // then their ids
 __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list) {
-    const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
+    const int lane = threadIdx.x & 31, base = layer * NEXP;
+#if FNX_NCARD == 1
+    if (ec.unified) {
+        if (ec.arena_full && (uint32_t) ec.lent[0] == 0u) {
+            if (lane == 0) list[0] = 0;
+            return;
+        }
+        for (int j = lane; j < nj; j += 32)
+            if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
+        __syncwarp();
+        int k = 0;
+        for (int j0 = 0; j0 < nj; j0 += 32) {
+            unsigned miss = __ballot_sync(0xffffffffu, j0 + lane < nj && ec.slot_of[base + jobs[j0 + lane].w] < 0);
+            if (miss && lane == 0) {
+                UnifiedRingView rv{ec.pool[0], ec.u_cap16, ec.u_dcap, ec.u_off16, ec.u_len16,
+                                   ec.u_next, ec.u_prev, ec.u_free_stack, ec.u_head, ec.hand,
+                                   ec.u_free_top, ec.lent, ec.owner, ec.ref, ec.slot_of,
+                                   ec.ep_gu, ec.ep_dn, ec.host_gu, ec.host_dn};
+                const uint32_t gu16 = ec.u_layer_gu16[layer], dn16 = ec.u_layer_dn16[layer];
+                while (miss) {
+                    const int g = base + jobs[j0 + __ffs(miss) - 1].w;
+                    miss &= miss - 1;
+                    const int s = upool_alloc_one(rv, g, gu16, dn16);
+                    if (s >= 0) list[1 + k++] = g;
+                }
+            }
+            __syncwarp();
+        }
+        for (int j = lane; j < nj; j += 32)
+            if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 1;
+        if (lane == 0) list[0] = k;
+        return;
+    }
+#endif
+    const int p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
     if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
         if (lane == 0) list[0] = 0;

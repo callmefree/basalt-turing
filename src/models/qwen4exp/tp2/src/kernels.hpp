@@ -325,6 +325,9 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
+#if FNX_NCARD == 1
+void cache_copy_unified(const ExpertCache& ec, const int* list, void* st);
+#endif
 // FNX_ARENA: the arena pool's first `to` slots lent where `from` were (from < to: slots [from, to) lent, their experts
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
 void arena_slots(const ExpertCache& ec, int from, int to, void* st);

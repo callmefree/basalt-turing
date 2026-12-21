@@ -318,6 +318,140 @@ struct Up {
     void expert_cache(const std::vector<std::vector<char>>& res, const std::vector<const char*>& hgu, const std::vector<const char*>& hdn,
                       const std::vector<double>* arena_score) {
         ExpertCache& ec = c.ec;
+#if FNX_NCARD == 1
+        if (unified_pool()) {
+            std::vector<uint32_t> lgu(NL), ldn(NL);
+            uint32_t min16 = UINT32_MAX, max16 = 0;
+            for (int l = 0; l < NL; ++l) {
+                const LayerW& L = c.L[(size_t) l];
+                if (L.gu_e_stride % 16 || L.down_e_stride % 16)
+                    throw std::runtime_error("expert cache: expert strides not in 16-byte units");
+                if (L.gu_e_stride / 16 > UINT32_MAX || L.down_e_stride / 16 > UINT32_MAX)
+                    throw std::runtime_error("expert cache: expert stride exceeds 32-bit 16-byte units");
+                lgu[(size_t) l] = (uint32_t) (L.gu_e_stride / 16);
+                ldn[(size_t) l] = (uint32_t) (L.down_e_stride / 16);
+                const uint32_t tot = lgu[(size_t) l] + ldn[(size_t) l];
+                if (tot == 0) throw std::runtime_error("expert cache: zero-byte expert");
+                min16 = std::min(min16, tot);
+                max16 = std::max(max16, tot);
+                ec.pool_of[l] = 0;
+            }
+            std::vector<int> live;
+            live.reserve((size_t) NL * NEXP);
+            for (int l = 0; l < NL; ++l)
+                for (int e = 0; e < NEXP; ++e)
+                    if (res[(size_t) l][(size_t) e]) live.push_back(l * NEXP + e);
+            if (live.empty())
+                throw std::runtime_error("expert cache: unified pool has no resident experts");
+            std::stable_sort(live.begin(), live.end(), [&](int a, int b) {
+                if (arena_score) {
+                    const double sa = (*arena_score)[(size_t) a], sb = (*arena_score)[(size_t) b];
+                    if (sa != sb) return sa < sb;
+                }
+                const int ea = a % NEXP, eb = b % NEXP;
+                if (ea != eb) return ea < eb;
+                return a / NEXP < b / NEXP;
+            });
+            const int n_live = (int) live.size();
+            uint64_t cap16 = 0;
+            std::vector<uint32_t> off0((size_t) n_live), len0((size_t) n_live);
+            for (int s = 0; s < n_live; ++s) {
+                const int l = live[(size_t) s] / NEXP;
+                const uint32_t tot = lgu[(size_t) l] + ldn[(size_t) l];
+                off0[(size_t) s] = (uint32_t) cap16;
+                len0[(size_t) s] = tot;
+                cap16 += tot;
+            }
+            const uint64_t min_ring16 = (uint64_t) (EXPERT_WINDOW_SLOTS + 1) * max16;
+            if (cap16 < min_ring16)
+                throw std::runtime_error("expert cache: unified pool has " + std::to_string((cap16 * 16) >> 20) +
+                                         " MiB, a window needs at least " + std::to_string((min_ring16 * 16 + (1u << 20) - 1) >> 20) +
+                                         " MiB (fewer experts in RAM)");
+            if (cap16 > (uint64_t) INT32_MAX)
+                throw std::runtime_error("expert cache: unified pool exceeds 32 GiB int16 limit");
+            const int dcap = 2 * (int) (cap16 / min16) + 64;
+            if (dcap < n_live + 2) throw std::runtime_error("expert cache: descriptor table overflow");
+            ec.unified = 1;
+            ec.n_pools = 1;
+            ec.arena_pool = arena_score ? 0 : -1;
+            ec.u_cap16 = (uint32_t) cap16;
+            ec.u_max16 = max16;
+            ec.u_min_ring16 = (uint32_t) min_ring16;
+            ec.u_dcap = dcap;
+            ec.s0[0] = 0;
+            ec.n[0] = (int) cap16;          // slot_bytes[0]=16 so pf_pick.hpp computes exact u_cap16 * 16 bytes
+            ec.slot_bytes[0] = 16;
+            ec.dn_off[0] = 0;
+            ec.n_slots = n_live;
+            ec.arena_full = arena_score && n_live == NL * NEXP;
+
+            std::vector<int> slot_of((size_t) NL * NEXP, -1);
+            std::vector<int> owner((size_t) dcap, -1);
+            std::vector<unsigned char> ref((size_t) dcap, 3);
+            std::vector<uint32_t> off((size_t) dcap, 0), len((size_t) dcap, 0);
+            std::vector<int> next((size_t) dcap, 0), prev((size_t) dcap, 0);
+            std::vector<int> fstack((size_t) dcap, 0);
+            for (int s = 0; s < n_live; ++s) {
+                const int i = live[(size_t) s];
+                slot_of[(size_t) i] = s;
+                owner[(size_t) s] = i;
+                ref[(size_t) s] = 0;
+                off[(size_t) s] = off0[(size_t) s];
+                len[(size_t) s] = len0[(size_t) s];
+                next[(size_t) s] = (s + 1 == n_live) ? 0 : s + 1;
+                prev[(size_t) s] = (s == 0) ? n_live - 1 : s - 1;
+            }
+            const int ftop = dcap - n_live;
+            for (int k = 0; k < ftop; ++k) fstack[(size_t) k] = n_live + k;
+
+            std::vector<const char*> epg(hgu), epd(hdn);
+            if (!arena_score) {
+                ck(cudaMalloc(&ec.pool[0], (size_t) cap16 * 16), "expert cache: unified pool");
+                if (track) track->push_back(ec.pool[0]);
+                c.bytes += (size_t) cap16 * 16;
+                for (int s = 0; s < n_live; ++s) {
+                    const int i = live[(size_t) s];
+                    const LayerW& L = c.L[(size_t) (i / NEXP)];
+                    char* at = ec.pool[0] + (size_t) off0[(size_t) s] * 16;
+                    ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
+                    ck(cudaMemcpy(at + L.gu_e_stride, hdn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "expert cache: fill");
+                    epg[(size_t) i] = at;
+                    epd[(size_t) i] = at + L.gu_e_stride;
+                }
+            }
+            ec.ep_gu = put<const char*>(epg.data(), epg.size() * sizeof(char*));
+            ec.ep_dn = put<const char*>(epd.data(), epd.size() * sizeof(char*));
+            ec.host_gu = put<const char*>(hgu.data(), hgu.size() * sizeof(char*));
+            ec.host_dn = put<const char*>(hdn.data(), hdn.size() * sizeof(char*));
+            c.ec_host_gu = hgu;
+            c.ec_host_dn = hdn;
+            ec.slot_of = put<int>(slot_of.data(), slot_of.size() * sizeof(int));
+            c.ec_owner0 = live;
+            c.ec_slot0 = slot_of;
+            c.ec_uoff0 = off0;
+            c.ec_ulen0 = len0;
+            ec.owner = put<int>(owner.data(), owner.size() * sizeof(int));
+            ec.ref = put<unsigned char>(ref.data(), ref.size());
+            const int head0 = 0;
+            ec.hand = put<int>(&head0, sizeof(int));
+            const int none[EC_POOLS] = {};
+            ec.lent = put<int>(none, sizeof none);
+            ec.u_off16 = put<uint32_t>(off.data(), off.size() * sizeof(uint32_t));
+            ec.u_len16 = put<uint32_t>(len.data(), len.size() * sizeof(uint32_t));
+            ec.u_next = put<int>(next.data(), next.size() * sizeof(int));
+            ec.u_prev = put<int>(prev.data(), prev.size() * sizeof(int));
+            ec.u_free_stack = put<int>(fstack.data(), fstack.size() * sizeof(int));
+            ec.u_head = put<int>(&head0, sizeof(int));
+            ec.u_free_top = put<int>(&ftop, sizeof(int));
+            ec.u_layer_gu16 = put<uint32_t>(lgu.data(), lgu.size() * sizeof(uint32_t));
+            ec.u_layer_dn16 = put<uint32_t>(ldn.data(), ldn.size() * sizeof(uint32_t));
+            for (int l = 0; l < NL; ++l) {
+                c.L[(size_t) l].gu_e.ep = ec.ep_gu + (size_t) l * NEXP;
+                c.L[(size_t) l].down_e.ep = ec.ep_dn + (size_t) l * NEXP;
+            }
+            return;
+        }
+#endif
         std::vector<std::pair<size_t, size_t>> sizes;   // each pool's (gate|up, down) bytes
         for (int l = 0; l < NL; ++l) {
             const LayerW& L = c.L[(size_t) l];
@@ -1576,9 +1710,24 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
+bool unified_pool() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_UNIFIED_POOL", 0);
+        if (v != 0 && v != 1)
+            throw std::runtime_error("FNX_UNIFIED_POOL: expected 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
+
 void Model::choose_residency() {
     resident.clear();
     score.clear();
+#if FNX_NCARD == 1
+    const bool use_unified = unified_pool();
+#else
+    const bool use_unified = false;
+#endif
     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
     // data/expert-routes.bin (expert use tallied over an agentic code-review panel).
     // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache
@@ -1622,12 +1771,15 @@ void Model::choose_residency() {
             bytes[(size_t) l] = (double) sizes[(size_t) l].first + sizes[(size_t) l].second;
             for (int e = 0; e < NEXP; ++e) {
                 const size_t i = (size_t) l * NEXP + e;
-                score[i] = (cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp)) / bytes[(size_t) l];
+                const double freq = cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp);
+                score[i] = use_unified ? freq : freq / bytes[(size_t) l];
             }
         }
-        auto plan = expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra);
+        auto plan = use_unified ? expert_residency_unified(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra)
+                                : expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra);
         resident = std::move(plan.resident);
-        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30), prof,
+        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30), prof,
+                     use_unified ? " [unified pool]" : "",
                      ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
     }
 }
@@ -1679,6 +1831,10 @@ void Model::free_experts() {
         c.ec = ExpertCache{};
         c.ec_owner0.clear();
         c.ec_slot0.clear();
+#if FNX_NCARD == 1
+        c.ec_uoff0.clear();
+        c.ec_ulen0.clear();
+#endif
         for (LayerW& L : c.L) {
             L.gu_e.p = L.down_e.p = nullptr;
             L.gu_e.ep = L.down_e.ep = nullptr;
@@ -1721,7 +1877,7 @@ void card_fields(CardW& c, F f) {
 #if FNX_Q4LITE
 // the q4_lite holder: its own binary and its own converter tool are built from this geometry together, so the image size follows it
 static_assert(sizeof(CardW) % 8 == 0, "q4_lite CardW: the holder image must stay pointer aligned");
-#elif !FNX_27B   // the 27B has no holder (plain loads only)
+#elif !FNX_27B && FNX_NCARD > 1   // the 27B has no holder (plain loads only); TP1 adds unified pool fields
 static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory

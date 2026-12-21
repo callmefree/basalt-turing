@@ -136,6 +136,24 @@ struct ExpertCache {
     int arena_pool = -1;
     int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
+#if FNX_NCARD == 1
+    // FNX_UNIFIED_POOL=1: single variable-size byte-ring pool covering all layers (unified_pool.hpp).
+    // All offsets/lengths are in 16-byte units; ec.pool[0] holds the entire pool, ec.lent[0] holds lent16.
+    int unified = 0;
+    int u_dcap = 0;
+    uint32_t u_cap16 = 0;
+    uint32_t u_max16 = 0;
+    uint32_t u_min_ring16 = 0;
+    uint32_t* u_off16 = nullptr;         // [u_dcap]
+    uint32_t* u_len16 = nullptr;         // [u_dcap]
+    int* u_next = nullptr;               // [u_dcap]
+    int* u_prev = nullptr;               // [u_dcap]
+    int* u_free_stack = nullptr;         // [u_dcap]
+    int* u_head = nullptr;               // [1]
+    int* u_free_top = nullptr;           // [1]
+    uint32_t* u_layer_gu16 = nullptr;    // [NL]
+    uint32_t* u_layer_dn16 = nullptr;    // [NL]
+#endif
 };
 
 struct LayerW {
@@ -219,6 +237,9 @@ struct CardW {
     ExpertCache ec;                    // n_slots 0: every routed expert in VRAM at its DW's p
     std::vector<const char*> ec_host_gu, ec_host_dn;   // ec.host_gu / host_dn on the host
     std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
+#if FNX_NCARD == 1
+    std::vector<uint32_t> ec_uoff0, ec_ulen0;   // unified pool initial node offsets/lengths (16-byte units)
+#endif
     std::vector<void*> expert_mem;     // what Model::place_experts allocated (freed by free_experts)
     size_t expert_bytes = 0;
 };
@@ -292,5 +313,8 @@ struct Model {
     // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
     void restore(const std::string& image, const Store& store);
 };
+
+// FNX_UNIFIED_POOL=0|1 (default 0): single-card unified variable-size expert pool.
+bool unified_pool();
 
 }  // namespace fnx

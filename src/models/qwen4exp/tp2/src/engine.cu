@@ -125,6 +125,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #if FNX_NCARD > 1
     if (combine_f32())
         throw std::runtime_error("FNX_COMBINE_F32=1 is only supported on a single card (FNX_NCARD=1)");
+    if (unified_pool())
+        throw std::runtime_error("FNX_UNIFIED_POOL=1 is only supported on a single card (FNX_NCARD=1)");
     bool peer_on = false;
     int peer_parts = 0;
 #if !FNX_HOSTRING && !FNX_HIP
@@ -347,6 +349,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_ONEHOP=0 is not supported on a single card (FNX_NCARD=1)");
         if (c == 0 && combine_f32())
             std::fprintf(stderr, "fnx: FNX_COMBINE_F32=1: single-card decode combine uses fp32 (no fp16 round-trip)\n");
+        if (c == 0 && unified_pool())
+            std::fprintf(stderr, "fnx: FNX_UNIFIED_POOL=1: single-card ExpertCache uses a unified variable-size byte-ring pool\n");
         b->ring.in = b->ring.ag = b->ring.next_in = b->ring.next_ag = nullptr;
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
@@ -409,8 +413,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-                const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+#if FNX_NCARD == 1
+                const size_t sb = ec.unified ? (size_t) ec.u_cap16 * 16 / (size_t) std::max(1, ec.n_slots) : ec.slot_bytes[ec.arena_pool];
+                const size_t pool_bytes = ec.unified ? (size_t) ec.u_cap16 * 16 : (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool];
+#else
+                const size_t sb = ec.slot_bytes[ec.arena_pool];
+                const size_t pool_bytes = (size_t) ec.n[ec.arena_pool] * sb;
+#endif
+                const size_t need = pool_bytes + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
@@ -433,7 +443,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
+#if FNX_NCARD == 1
+            const size_t slots = ec.unified ? (size_t) ec.u_cap16 * 16 : (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool];
+#else
+            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool];
+#endif
+            const size_t page = kvp_page(c) * sizeof(uint16_t);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -454,7 +469,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = EXPERT_WINDOW_SLOTS;
             const size_t page = kvp_page(c) * sizeof(uint16_t);
+#if FNX_NCARD == 1
+            const size_t room = ec.unified
+                                    ? (size_t) (ec.u_cap16 - ec.u_min_ring16) * 16 + (arena_slot_off(c) - (size_t) n_pages * page)
+                                    : (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
+#else
             const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
+#endif
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
     } else {
@@ -469,10 +490,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool;
             b->n_pages = arena_cap_;
-            char* region = (char*) dalloc<uint8_t>(arena_slot_off(c) + (size_t) ec.n[p] * ec.slot_bytes[p]);
+#if FNX_NCARD == 1
+            const size_t pool_bytes = ec.unified ? (size_t) ec.u_cap16 * 16 : (size_t) ec.n[p] * ec.slot_bytes[p];
+#else
+            const size_t pool_bytes = (size_t) ec.n[p] * ec.slot_bytes[p];
+#endif
+            char* region = (char*) dalloc<uint8_t>(arena_slot_off(c) + pool_bytes);
             b->pool = (uint16_t*) region;
             ec.pool[p] = region + arena_slot_off(c);
-            m.cards[c].bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
+            m.cards[c].bytes += pool_bytes;
             arena_fill(c, b->st);
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
@@ -516,6 +542,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool;
             char buf[96];
+#if FNX_NCARD == 1
+            if (ec.unified)
+                std::snprintf(buf, sizeof buf, "%sunified %d experts (%.1f GiB)", c ? ", " : "", ec.n_slots,
+                              (double) ec.u_cap16 * 16 / (1ull << 30));
+            else
+#endif
             std::snprintf(buf, sizeof buf, "%s%d x %.2f MiB (%.1f GiB)", c ? ", " : "", ec.n[p], ec.slot_bytes[p] / 1048576.0,
                           (double) ec.n[p] * ec.slot_bytes[p] / (1ull << 30));
             per += buf;
@@ -566,6 +598,51 @@ size_t Engine::arena_slot_off(int c) const {
 void Engine::arena_fill(int c, cudaStream_t st) {
     ExpertCache& ec = m_.cards[c].ec;
     const CardW& w = m_.cards[c];
+#if FNX_NCARD == 1
+    if (ec.unified) {
+        const int n_live = ec.n_slots, dcap = ec.u_dcap, ftop = dcap - n_live, head0 = 0;
+        std::vector<int> owner((size_t) dcap, -1), next((size_t) dcap, 0), prev((size_t) dcap, 0), fstack((size_t) dcap, 0);
+        std::vector<unsigned char> ref((size_t) dcap, 3);
+        std::vector<uint32_t> off((size_t) dcap, 0), len((size_t) dcap, 0);
+        std::vector<const char*> epg(w.ec_host_gu), epd(w.ec_host_dn);
+        std::vector<int> list;
+        list.reserve((size_t) n_live + 1);
+        list.push_back(n_live);
+        for (int s = 0; s < n_live; ++s) {
+            const int i = w.ec_owner0[(size_t) s];
+            const LayerW& L = w.L[(size_t) (i / NEXP)];
+            owner[(size_t) s] = i;
+            ref[(size_t) s] = 0;
+            off[(size_t) s] = w.ec_uoff0[(size_t) s];
+            len[(size_t) s] = w.ec_ulen0[(size_t) s];
+            next[(size_t) s] = (s + 1 == n_live) ? 0 : s + 1;
+            prev[(size_t) s] = (s == 0) ? n_live - 1 : s - 1;
+            char* at = ec.pool[0] + (size_t) off[(size_t) s] * 16;
+            epg[(size_t) i] = at;
+            epd[(size_t) i] = at + L.gu_e_stride;
+            list.push_back(i);
+        }
+        for (int k = 0; k < ftop; ++k) fstack[(size_t) k] = n_live + k;
+        ck(cudaMemcpy(ec.owner, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: unified owners");
+        ck(cudaMemcpy(ec.slot_of, w.ec_slot0.data(), w.ec_slot0.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: unified slots");
+        ck(cudaMemcpy(ec.ref, ref.data(), ref.size(), cudaMemcpyHostToDevice), "arena: unified refs");
+        ck(cudaMemcpy(ec.u_off16, off.data(), off.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "arena: unified offs");
+        ck(cudaMemcpy(ec.u_len16, len.data(), len.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "arena: unified lens");
+        ck(cudaMemcpy(ec.u_next, next.data(), next.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: unified next");
+        ck(cudaMemcpy(ec.u_prev, prev.data(), prev.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: unified prev");
+        ck(cudaMemcpy(ec.u_free_stack, fstack.data(), fstack.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: unified fstack");
+        ck(cudaMemcpy(ec.u_head, &head0, sizeof(int), cudaMemcpyHostToDevice), "arena: unified head");
+        ck(cudaMemcpy(ec.hand, &head0, sizeof(int), cudaMemcpyHostToDevice), "arena: unified hand");
+        ck(cudaMemcpy(ec.u_free_top, &ftop, sizeof(int), cudaMemcpyHostToDevice), "arena: unified ftop");
+        ck(cudaMemset(ec.lent, 0, sizeof(int)), "arena: unified lent");
+        int* dlist = dalloc<int>(list.size());
+        ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
+        cache_copy_unified(ec, dlist, st);
+        ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
+        ck(cudaMemcpyAsync(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
+        return;
+    }
+#endif
     const int p = ec.arena_pool;
     // only the arena pool's part: the other pools' slots keep what an earlier engine copied into them, and their
     // tables say so
@@ -613,6 +690,9 @@ int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
     const long need = (long) w * (long) (kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
     if (need <= 0) return 0;
+#if FNX_NCARD == 1
+    if (ec.unified) return (int) ((need + 15) / 16);
+#endif
     const long sb = (long) ec.slot_bytes[ec.arena_pool];
     return (int) ((need + sb - 1) / sb);
 }
@@ -630,6 +710,107 @@ std::vector<int> Engine::arena_lent() const {
 void Engine::arena_refill(int c, int from, int to) {
     ExpertCache& ec = m_.cards[c].ec;
     const CardW& w = m_.cards[c];
+#if FNX_NCARD == 1
+    if (ec.unified) {
+        const int dcap = ec.u_dcap;
+        std::vector<int> slot_of((size_t) NL * NEXP), owner((size_t) dcap), next((size_t) dcap), prev((size_t) dcap), fstack((size_t) dcap);
+        std::vector<unsigned char> ref((size_t) dcap);
+        std::vector<uint32_t> off((size_t) dcap), len((size_t) dcap);
+        std::vector<const char*> epg((size_t) NL * NEXP), epd((size_t) NL * NEXP);
+        int head = 0, ftop = 0;
+        ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: slots");
+        ck(cudaMemcpy(owner.data(), ec.owner, owner.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: owners");
+        ck(cudaMemcpy(ref.data(), ec.ref, ref.size(), cudaMemcpyDeviceToHost), "arena: refs");
+        ck(cudaMemcpy(off.data(), ec.u_off16, off.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost), "arena: offs");
+        ck(cudaMemcpy(len.data(), ec.u_len16, len.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost), "arena: lens");
+        ck(cudaMemcpy(next.data(), ec.u_next, next.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: next");
+        ck(cudaMemcpy(prev.data(), ec.u_prev, prev.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: prev");
+        ck(cudaMemcpy(fstack.data(), ec.u_free_stack, fstack.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: fstack");
+        ck(cudaMemcpy(&head, ec.u_head, sizeof(int), cudaMemcpyDeviceToHost), "arena: head");
+        ck(cudaMemcpy(&ftop, ec.u_free_top, sizeof(int), cudaMemcpyDeviceToHost), "arena: ftop");
+        ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
+        ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
+
+        std::vector<int> out;
+        for (int i = 0; i < NL * NEXP; ++i)
+            if (slot_of[(size_t) i] < 0) out.push_back(i);
+        std::stable_sort(out.begin(), out.end(), [&](int a, int b) {
+            const double sa = m_.score[(size_t) a], sb = m_.score[(size_t) b];
+            if (sa != sb) return sa > sb;
+            const int ea = a % NEXP, eb = b % NEXP;
+            if (ea != eb) return ea < eb;
+            return a / NEXP < b / NEXP;
+        });
+        std::vector<char> used(out.size(), 0);
+        int placed = 0;
+        std::vector<int> holes;
+        int cur = head;
+        for (int step = 0; step < dcap; ++step) {
+            if (owner[(size_t) cur] < 0 && ref[(size_t) cur] == 0) holes.push_back(cur);
+            cur = next[(size_t) cur];
+            if (cur == head) break;
+        }
+        for (int hnode : holes) {
+            uint32_t cur_off = off[(size_t) hnode], rem = len[(size_t) hnode];
+            for (size_t oi = 0; oi < out.size(); ++oi) {
+                if (used[oi]) continue;
+                const int i = out[oi];
+                const LayerW& L = w.L[(size_t) (i / NEXP)];
+                const uint32_t tot = (uint32_t) ((L.gu_e_stride + L.down_e_stride) / 16);
+                if (tot > rem) continue;
+                used[oi] = 1;
+                ++placed;
+                char* at = ec.pool[0] + (size_t) cur_off * 16;
+                ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "arena: unified refill");
+                ck(cudaMemcpy(at + L.gu_e_stride, w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "arena: unified refill");
+                epg[(size_t) i] = at;
+                epd[(size_t) i] = at + L.gu_e_stride;
+                if (tot == rem) {
+                    owner[(size_t) hnode] = i;
+                    ref[(size_t) hnode] = 0;
+                    slot_of[(size_t) i] = hnode;
+                    rem = 0;
+                    break;
+                }
+                const int node = fstack[(size_t) (--ftop)];
+                const int pv = prev[(size_t) hnode];
+                off[(size_t) node] = cur_off;
+                len[(size_t) node] = tot;
+                owner[(size_t) node] = i;
+                ref[(size_t) node] = 0;
+                slot_of[(size_t) i] = node;
+                next[(size_t) pv] = node;
+                prev[(size_t) node] = pv;
+                next[(size_t) node] = hnode;
+                prev[(size_t) hnode] = node;
+                if (hnode == head) head = node;
+                cur_off += tot;
+                rem -= tot;
+                off[(size_t) hnode] = cur_off;
+                len[(size_t) hnode] = rem;
+            }
+        }
+        if (ec.arena_full && to == 0 && placed < (int) out.size()) {
+            // Prior dynamic borrowing shifted sizes inside [from, cap); restore the packed full layout.
+            arena_fill(c, cb_[c]->st);
+            ck(cudaStreamSynchronize(cb_[c]->st), "arena: unified full repack");
+            return;
+        }
+        ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
+        ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
+        ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
+        ck(cudaMemcpy(ec.owner, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
+        ck(cudaMemcpy(ec.ref, ref.data(), ref.size(), cudaMemcpyHostToDevice), "arena: refs");
+        ck(cudaMemcpy(ec.u_off16, off.data(), off.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "arena: offs");
+        ck(cudaMemcpy(ec.u_len16, len.data(), len.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "arena: lens");
+        ck(cudaMemcpy(ec.u_next, next.data(), next.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: next");
+        ck(cudaMemcpy(ec.u_prev, prev.data(), prev.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: prev");
+        ck(cudaMemcpy(ec.u_free_stack, fstack.data(), fstack.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fstack");
+        ck(cudaMemcpy(ec.u_head, &head, sizeof(int), cudaMemcpyHostToDevice), "arena: head");
+        ck(cudaMemcpy(ec.u_free_top, &ftop, sizeof(int), cudaMemcpyHostToDevice), "arena: ftop");
+        return;
+    }
+#endif
     const int p = ec.arena_pool, s0 = ec.s0[p];
     std::vector<int> slot_of((size_t) NL * NEXP);
     ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: slots");
@@ -676,6 +857,12 @@ void Engine::arena_set(int w) {
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaDeviceSynchronize(), "arena: cards idle");
         const int from = arena_slots_for(c, arena_w_), to = arena_slots_for(c, w);
+#if FNX_NCARD == 1
+        if (ec.unified) {
+            if ((uint32_t) to > ec.u_cap16 - ec.u_min_ring16)
+                throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few bytes");
+        } else
+#endif
         if (to > ec.n[ec.arena_pool] - EXPERT_WINDOW_SLOTS) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
         arena_slots(ec, from, to, b.st);
         ck(cudaStreamSynchronize(b.st), "arena: slots");
@@ -703,6 +890,10 @@ void Engine::arena_set(int w) {
     for (int c = 0; c < NCARD; ++c) {
         const ExpertCache& ec = m_.cards[c].ec;
         per += (c ? " / " : "") + std::to_string(now[(size_t) c]);
+#if FNX_NCARD == 1
+        if (ec.unified) gib = std::max(gib, (double) now[(size_t) c] * 16 / (1ull << 30));
+        else
+#endif
         gib = std::max(gib, (double) now[(size_t) c] * ec.slot_bytes[ec.arena_pool] / (1ull << 30));
     }
     std::fprintf(stderr, "fnx: arena: K/V pool %d -> %d pages (own %d, at most %d); slots lent %s (up to %.2f GiB of a card's experts in RAM), in %.1f ms\n",

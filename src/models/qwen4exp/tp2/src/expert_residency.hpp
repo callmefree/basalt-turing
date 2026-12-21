@@ -57,4 +57,48 @@ inline ExpertResidency expert_residency(const std::vector<std::pair<size_t, size
     return plan;
 }
 
+// Unified variable-size pool residency: rank by frequency (byte-optimal for PCIe bytes saved per
+// VRAM byte, no /bytes[l] penalty) with round-robin (e, l) tie-breaking so uniform profiles spread
+// evictions evenly across all layers instead of starving the largest quant pairs.
+inline ExpertResidency expert_residency_unified(const std::vector<std::pair<size_t, size_t>>& sizes,
+                                              const std::vector<double>& score, int nexp, int floor,
+                                              double want, int extra) {
+    size_t max_bytes = 0, total_bytes = 0;
+    for (const auto& s : sizes) {
+        const size_t b = s.first + s.second;
+        if (b > max_bytes) max_bytes = b;
+        total_bytes += b * (size_t) nexp;
+    }
+    const size_t min_bytes = (size_t) (floor + 1) * max_bytes;
+    if (total_bytes < min_bytes)
+        throw std::runtime_error("expert residency: model experts are smaller than a unified window pool requires");
+    std::vector<int> order(sizes.size() * (size_t) nexp);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const double sa = score[(size_t) a], sb = score[(size_t) b];
+        if (sa != sb) return sa < sb;
+        const int ea = a % nexp, eb = b % nexp;
+        if (ea != eb) return ea < eb;
+        return a / nexp < b / nexp;
+    });
+    ExpertResidency plan;
+    plan.resident.assign(sizes.size(), std::vector<char>((size_t) nexp, 1));
+    size_t kept_bytes = total_bytes;
+    int added = 0;
+    for (int i : order) {
+        if (plan.moved >= want && added >= extra) break;
+        const size_t l = (size_t) (i / nexp);
+        const size_t b = sizes[l].first + sizes[l].second;
+        if (kept_bytes < min_bytes + b) break;
+        if (plan.moved >= want) ++added;
+        plan.resident[l][(size_t) (i % nexp)] = 0;
+        kept_bytes -= b;
+        plan.moved += (double) b;
+        ++plan.count;
+    }
+    if (plan.moved < want || added < extra)
+        throw std::runtime_error("expert residency: requested RAM placement leaves too few bytes for a unified window pool");
+    return plan;
+}
+
 }  // namespace fnx

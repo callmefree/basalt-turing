@@ -2,6 +2,9 @@
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
 #include "env.hpp"
+#if FNX_NCARD == 1
+#include "unified_pool.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2004,18 +2007,60 @@ __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const
         const int k = (int) (i / per);
         const size_t o = i % per;
         const int g = list[1 + k];
+#if FNX_NCARD == 1
+        if (ec.unified) {
+            char* at = ec.pool[0] + (size_t) ec.u_off16[ec.slot_of[g]] * 16;
+            if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
+            else reinterpret_cast<uint4*>(at + gu_bytes)[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+            continue;
+        }
+#endif
         char* at = ec.pool[p] + (size_t) (ec.slot_of[g] - ec.s0[p]) * ec.slot_bytes[p];
         if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
         else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
     }
 }
+#if FNX_NCARD == 1
+__global__ void __launch_bounds__(256) k_cache_copy_unified(ExpertCache ec, const int* list) {
+    const int n = list[0];
+    for (int k = blockIdx.x; k < n; k += gridDim.x) {
+        const int g = list[1 + k];
+        const int l = g / NEXP;
+        const size_t gu_bytes = (size_t) ec.u_layer_gu16[l] * 16;
+        const size_t dn_bytes = (size_t) ec.u_layer_dn16[l] * 16;
+        const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
+        char* at = ec.pool[0] + (size_t) ec.u_off16[ec.slot_of[g]] * 16;
+        for (size_t o = threadIdx.x; o < per; o += blockDim.x) {
+            if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
+            else reinterpret_cast<uint4*>(at + gu_bytes)[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        }
+    }
+}
+__global__ void __launch_bounds__(1) k_unified_arena_slots(ExpertCache ec, uint32_t from16, uint32_t to16) {
+    UnifiedRingView rv{ec.pool[0], ec.u_cap16, ec.u_dcap, ec.u_off16, ec.u_len16,
+                       ec.u_next, ec.u_prev, ec.u_free_stack, ec.u_head, ec.hand,
+                       ec.u_free_top, ec.lent, ec.owner, ec.ref, ec.slot_of,
+                       ec.ep_gu, ec.ep_dn, ec.host_gu, ec.host_dn};
+    if (to16 > from16) upool_lend(rv, to16);
+    else upool_reclaim(rv, from16, to16);
+}
+#endif
 }  // namespace
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st) {
     k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]);
     ck_launch("cache_copy");
 }
+#if FNX_NCARD == 1
+void cache_copy_unified(const ExpertCache& ec, const int* list, void* st) {
+    k_cache_copy_unified<<<640, 256, 0, (cudaStream_t) st>>>(ec, list);
+    ck_launch("cache_copy_unified");
+}
+#endif
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
     const int p = ec.pool_of[layer];
+#if FNX_NCARD == 1
+    if (!ec.unified)
+#endif
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
     if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
@@ -2045,6 +2090,18 @@ __global__ void k_arena_slots(ExpertCache ec, int from, int to) {
 }
 }  // namespace
 void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
+#if FNX_NCARD == 1
+    if (ec.unified) {
+        if (ec.arena_pool < 0 || from < 0 || to < 0 || (uint32_t) from > ec.u_cap16 || (uint32_t) to > ec.u_cap16)
+            throw std::runtime_error("arena_slots: unified pool range out of bounds");
+        if ((uint32_t) to > ec.u_cap16 - ec.u_min_ring16)
+            throw std::runtime_error("arena_slots: unified pool would keep fewer bytes than a window needs");
+        if (from == to) return;
+        k_unified_arena_slots<<<1, 1, 0, (cudaStream_t) st>>>(ec, (uint32_t) from, (uint32_t) to);
+        ck_launch("arena_slots");
+        return;
+    }
+#endif
     if (ec.arena_pool < 0 || from < 0 || to < 0 || from > ec.n[ec.arena_pool] || to > ec.n[ec.arena_pool])
         throw std::runtime_error("arena_slots: slots out of range");
     if (from == to) return;

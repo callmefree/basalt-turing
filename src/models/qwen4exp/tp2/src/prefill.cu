@@ -545,6 +545,10 @@ struct Engine::Pf {
     int stage_rows = 0;               // FNX_PF_STAGE_ROWS (default 2048): shorter reads take the experts in place
     const char **ep_gu = nullptr, **ep_dn = nullptr, **ep_hgu = nullptr, **ep_hdn = nullptr;
     int* slot_h = nullptr;            // pinned: the ExpertCache's slot_of at the pass's start
+#if FNX_NCARD == 1
+    uint32_t* u_off16_h = nullptr;    // pinned: unified pool node offsets (16-byte units)
+    size_t u_off16_cap = 0;
+#endif
     struct Copy {
         const char* src;
         char* dst;
@@ -1366,6 +1370,13 @@ void Engine::prefill_alloc() {
             own_pinned(p->ep_hdn);
             ckc(cudaMallocHost(&p->slot_h, (size_t) NL * NEXP * sizeof(int)), "pinned slots");
             own_pinned(p->slot_h);
+#if FNX_NCARD == 1
+            if (w.ec.unified) {
+                ckc(cudaMallocHost(&p->u_off16_h, (size_t) w.ec.u_dcap * sizeof(uint32_t)), "pinned unified offs");
+                own_pinned(p->u_off16_h);
+                p->u_off16_cap = (size_t) w.ec.u_dcap;
+            }
+#endif
             ckc(cudaStreamCreateWithFlags(&p->cs, cudaStreamNonBlocking), "copy stream");
             own_stream(p->cs);
             for (int k = 0; k < 2; ++k)
@@ -1718,6 +1729,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         each([&](int, CardBuf& b, const CardW& w, Pf& p) {
             const ExpertCache& ec = w.ec;
             ckc(cudaMemcpyAsync(p.slot_h, ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
+#if FNX_NCARD == 1
+            if (ec.unified) {
+                if ((size_t) ec.u_dcap > p.u_off16_cap)
+                    throw std::runtime_error("prefill: unified pool descriptor count grew past pinned buffer");
+                ckc(cudaMemcpyAsync(p.u_off16_h, ec.u_off16, (size_t) ec.u_dcap * sizeof(uint32_t), cudaMemcpyDeviceToHost, b.st), "unified offs");
+            }
+#endif
             ckc(cudaStreamSynchronize(b.st), "slots");
             p.staged = p.in_place = 0;
             for (int l = 0; l < NL; ++l) {
@@ -1738,9 +1756,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     const size_t i = (size_t) l * NEXP + e;
                     const int s = p.slot_h[i];
                     if (s >= 0) {
-                        const int q = ec.pool_of[l];
-                        const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
-                        p.ep_hgu[i] = at, p.ep_hdn[i] = at + ec.dn_off[q];
+#if FNX_NCARD == 1
+                        if (ec.unified) {
+                            const char* at = ec.pool[0] + (size_t) p.u_off16_h[s] * 16;
+                            p.ep_hgu[i] = at, p.ep_hdn[i] = at + gs;
+                        } else
+#endif
+                        {
+                            const int q = ec.pool_of[l];
+                            const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
+                            p.ep_hgu[i] = at, p.ep_hdn[i] = at + ec.dn_off[q];
+                        }
                     } else if (k < fit) {
                         p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
                         add(w.ec_host_gu[i], gu_at + (size_t) k * gs, gs);
