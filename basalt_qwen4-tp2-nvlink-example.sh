@@ -81,6 +81,7 @@ EXPERT_PROFILE="${EXPERT_PROFILE:-$BASE/expert-profile-q4lite-uniform-raw.bin}"
 PORT="${PORT:-8095}"
 HOST="${HOST:-127.0.0.1}"
 READY_TIMEOUT="${READY_TIMEOUT:-900}"
+API_KEY_FILE="${API_KEY_FILE:-}"
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
 # Up to the K/V pool's own pages, all routed experts fit in VRAM. Longer contexts reserve a
 # host expert budget up front instead of letting the arena lend the experts later.
@@ -217,6 +218,8 @@ launch_server() {
     cd "$BASALT"
     PF_ENV=()
     if [ "$PF_PASS" != "auto" ]; then PF_ENV=(FNX_PF_PASS="$PF_PASS"); fi
+    AUTH_ARGS=()
+    if [ -n "$API_KEY_FILE" ]; then AUTH_ARGS=(--api-key-file "$API_KEY_FILE"); fi
     nohup env \
         BASALT_TP2_BIN="$ENGINE" \
         BASALT_TP2_GRAMMAR="$GRAMMAR" \
@@ -233,6 +236,7 @@ launch_server() {
         --config "$CONFIG" \
         --host "$HOST" \
         --port "$PORT" \
+        "${AUTH_ARGS[@]}" \
         --thinking-loop-coverage "$THINKING_LOOP_COVERAGE" \
         >> "$SERVER_LOG" 2>&1 &
     echo $! > "$PIDFILE"
